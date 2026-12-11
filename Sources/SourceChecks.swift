@@ -1,4 +1,5 @@
 import Foundation
+import CryptoKit
 
 // 各来源独立离线契约测试。仅使用合成统计字段，不读取用户数据。
 enum SourceChecks {
@@ -112,6 +113,7 @@ enum SourceChecks {
         precondition(aliases.activeTools() == [copilot] && aliases.summary(copilot, .today, visible: [copilot]).partialOutput == 0.00011)
         print("PASS: Copilot aliases, no duplicate tool or partial token total")
         checkStatisticsDirectory()
+        checkSoftwareUpdates()
     }
 
     private static func checkStatisticsDirectory() {
@@ -154,5 +156,45 @@ enum SourceChecks {
             precondition(LocalSnapshot.preferredDirectory(defaults: defaults) == LocalSnapshot.defaultDirectory)
         } catch { preconditionFailure("Synthetic statistics directory fixture failed") }
         print("PASS: configurable statistics directory, four data sources, empty directory isolation, default preference")
+    }
+
+    private static func checkSoftwareUpdates() {
+        let current = ReleaseVersion("0.1.0")!
+        precondition(ReleaseVersion("v0.1") == current && ReleaseVersion("0.10.0")! > ReleaseVersion("0.2.9")!)
+        precondition(ReleaseVersion("v0.2-beta") == nil && ReleaseVersion("1..2") == nil)
+        let payload = Data("synthetic package".utf8)
+        let digest = SHA256.hash(data: payload).map { String(format: "%02x", $0) }.joined()
+        let name = "Luma-0.2.0-macos-universal.dmg"
+        let address = "https://github.com/woshidaxiaa/luma/releases/download/v0.2/\(name)"
+        let asset: [String: Any] = ["name": name, "size": payload.count, "state": "uploaded", "digest": "sha256:\(digest)", "browser_download_url": address]
+        func fixture(tag: String = "v0.2", prerelease: Bool = false, draft: Bool = false, assets: [[String: Any]]? = nil) -> Data {
+            try! JSONSerialization.data(withJSONObject: ["tag_name": tag, "prerelease": prerelease, "draft": draft, "body": "合成更新日志", "assets": assets ?? [asset]])
+        }
+        let release = try! UpdateService.parse(fixture(), current: current)!
+        precondition(release.version == ReleaseVersion("0.2.0") && release.notes == "合成更新日志")
+        precondition(try! UpdateService.parse(fixture(tag: "v0.1"), current: current) == nil)
+        precondition(try! UpdateService.parse(fixture(tag: "v0.0.9"), current: current) == nil)
+        for invalid in [fixture(prerelease: true), fixture(draft: true), fixture(assets: []), fixture(assets: [asset, asset]), fixture(tag: "v0.2-beta")] {
+            do { _ = try UpdateService.parse(invalid, current: current); preconditionFailure("Invalid release accepted") } catch { }
+        }
+        for (key, value) in [("browser_download_url", "https://example.invalid/file" as Any), ("digest", "sha256:invalid" as Any), ("size", UpdateService.maxPackage + 1 as Any), ("state", "new" as Any)] {
+            var bad = asset
+            bad[key] = value
+            do { _ = try UpdateService.parse(fixture(assets: [bad]), current: current); preconditionFailure("Invalid asset accepted") } catch { }
+        }
+        try! UpdateService.verify(payload, release: release)
+        do { try UpdateService.verify(Data(repeating: 0, count: payload.count), release: release); preconditionFailure("Wrong hash accepted") } catch { }
+        let fm = FileManager.default
+        let directory = fm.temporaryDirectory.appendingPathComponent("luma-update-test-\(UUID().uuidString)", isDirectory: true)
+        try! fm.createDirectory(at: directory, withIntermediateDirectories: false)
+        defer { try? fm.removeItem(at: directory) }
+        let target = directory.appendingPathComponent(name)
+        do { try UpdateService.saveVerified(Data(), release: release, to: target); preconditionFailure("Invalid file saved") } catch { }
+        precondition(!fm.fileExists(atPath: target.path))
+        do { try UpdateService.saveVerified(payload, release: release, to: target) } catch { preconditionFailure("Verified save failed: \(error)") }
+        precondition(try! Data(contentsOf: target) == payload)
+        precondition(try! target.resourceValues(forKeys: [.quarantinePropertiesKey]).quarantineProperties != nil)
+        do { try UpdateService.saveVerified(payload, release: release, to: target); preconditionFailure("Existing file replaced") } catch { }
+        print("PASS: stable release comparison, expected GitHub asset, SHA-256, download safety marker, no overwrite")
     }
 }

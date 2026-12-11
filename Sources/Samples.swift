@@ -1053,6 +1053,7 @@ struct MenuQuotaReading {
         didSet { defaults.set(statusQuotaPeriod, forKey: Self.quotaPeriodKey) }
     }
     var showSettings = false
+    let updates: SoftwareUpdates
     private(set) var snapshot: LocalSnapshot
     private(set) var active: Set<Tool>
     private(set) var preferences: ToolPreferences
@@ -1064,6 +1065,7 @@ struct MenuQuotaReading {
         let initial = snapshot ?? LocalSnapshot()
         self.snapshot = initial
         self.defaults = defaults
+        self.updates = SoftwareUpdates(defaults: defaults)
         self.dataDirectory = LocalSnapshot.preferredDirectory(defaults: defaults)
         self.active = initial.activeTools()
         self.preferences = ToolPreferences(defaults: defaults)

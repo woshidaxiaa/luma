@@ -2,8 +2,8 @@
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
-VERSION=0.1.0
-BUILD=42
+VERSION=0.1.1
+BUILD=43
 OUTPUT="${1:-$ROOT/dist}"
 APP="$OUTPUT/Luma.app"
 DMG="$OUTPUT/Luma-$VERSION-macos-universal.dmg"

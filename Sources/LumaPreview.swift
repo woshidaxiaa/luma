@@ -66,6 +66,10 @@ struct Workbench: View {
             }
         }.background(.white).foregroundStyle(ink).preferredColorScheme(.light)
             .sheet(isPresented: $state.showSettings) { SettingsPanel(state: state) }
+            .alert("Luma 有可用更新", isPresented: Binding(get: { state.updates.showReminder }, set: { state.updates.showReminder = $0 })) {
+                Button("查看更新") { state.showSettings = true }
+                Button("稍后", role: .cancel) { }
+            } message: { Text(state.updates.status + "，可在设置中查看更新日志。") }
             .task { if !fixtureMode { await state.refreshWhileVisible() } }
     }
     var sidebar: some View {
@@ -533,6 +537,7 @@ struct SettingsPanel: View {
             HStack { Text("设置").font(.title2.bold()); Spacer(); Text("更改自动保存").font(.caption).foregroundStyle(muted) }
             ScrollView {
                 VStack(alignment: .leading, spacing: 20) {
+                    SoftwareUpdateCard(updates: state.updates)
                     VStack(alignment: .leading, spacing: 8) {
                         Label("菜单栏", systemImage: "menubar.rectangle").font(.headline)
                         Card(padding: 12) {
@@ -762,6 +767,13 @@ struct MenuPanel: View {
             } else {
                 EmptyState(icon: "square.grid.2x2", message: "暂无可用统计。请先准备本机统计数据，或在设置中管理工具。")
             }
+            HStack {
+                Button { state.showSettings = true; open(.overview, nil); state.updates.check() } label: {
+                    Label("检查更新", systemImage: "arrow.down.circle").font(.caption)
+                }.buttonStyle(.borderless).disabled(state.updates.busy)
+                Spacer()
+                if state.updates.release != nil { Text("有新版本").font(.caption).foregroundStyle(accentText) }
+            }
             Button { open(.overview, .all) } label: {
                 HStack(spacing: 8) {
                     Text("打开工作台").font(.caption.weight(.semibold))
@@ -900,6 +912,7 @@ struct MenuRoot: View {
         }
         let initial = PreviewState()
         initial.startStatusRefresh()
+        initial.updates.check(automaticCheck: true)
         _state = State(initialValue: initial)
     }
     var body: some Scene {
@@ -1171,6 +1184,12 @@ struct MenuRoot: View {
         let initial = ToolPreferences(ids: ["workbuddy","unknown","all","workbuddy","codex"], visibility: ["unknown":"shown","grok":"shown","claude":"hidden","codex":"invalid"])
         initial.save(to: defaults)
         let state = PreviewState(snapshot: snapshot, defaults: defaults)
+        precondition(state.updates.automatic)
+        state.updates.automatic = false
+        let restoredUpdates = PreviewState(snapshot: snapshot, defaults: defaults).updates
+        precondition(!restoredUpdates.automatic)
+        restoredUpdates.check(automaticCheck: true)
+        precondition(!restoredUpdates.busy && restoredUpdates.status == "尚未检查更新")
         precondition(Array(state.preferences.order.prefix(4)) == [.buddy,.codex,.claude,.grok] && state.preferences.order.count == Tool.registry.count && state.visibleTools == [.buddy,.codex,.grok])
         precondition(state.statusQuotaLabel?.hasPrefix("Codex 每周 ") == true)
         precondition(state.statusQuotaStyle == .compact)
