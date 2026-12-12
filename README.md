@@ -12,7 +12,7 @@
 
 Luma 将不同 AI 工具的用量、额度和费用集中到一个界面，让你随时掌握模型消耗、输出性能和项目使用情况。
 
-> 当前版本为 **v0.1.1 公开测试版**。已支持 35 个统计来源的基础展示，但尚未集成独立采集器，需要本机已有兼容的统计数据。
+> Luma 接入 35 个统计来源。本机日志与已登录千问办公的本机额度可自动读取，其他账号用量可在设置中连接。
 
 ## 功能特色
 
@@ -34,12 +34,14 @@ Luma 将不同 AI 工具的用量、额度和费用集中到一个界面，让�
 
 | 样式 | 示例 |
 | --- | --- |
-| 极简 | `75%` |
-| 紧凑（默认） | 工具系统图标 + `75%` |
-| 标准 | 工具系统图标 + `周 75%` |
-| 完整 | `Codex 每周 75%` |
+| 极简 | Luma 图标 + `75%` |
+| 紧凑（默认） | 工具图标 + `75%` |
+| 标准 | 工具图标 + `周 75%` |
+| 完整 | Luma 图标 + `Codex 每周 75%` |
 
-额度较低或可能过期时显示警示标记。关闭额度显示后仅保留 Luma 图标。开启菜单栏额度显示时，应用约每分钟重新读取本地统计，不主动查询账号接口。
+导入的历史额度和过期读数只在面板中查看，不显示为顶部的当前额度。额度较低时标记提醒；没有新鲜读数或关闭额度显示时，仅保留 Luma 图标。
+
+菜单栏和主窗口优先使用 `~/.luma/tool-icons/` 内按工具 ID 命名的 PNG（如 `codex.png`），其次使用本机应用图标，缺少图标时使用系统符号。自定义图标重启后生效。
 
 ## 支持的统计来源
 
@@ -51,15 +53,41 @@ Luma 将不同 AI 工具的用量、额度和费用集中到一个界面，让�
 | 其他编程工具 | Hermes、ZCode、MiMoCode、OpenClaw、Pi、Prime Agent、CodeBuddy、DeepSeek Harness、OpenCode、Qwen Code、Kimi Code、Muse Code、Command Code |
 | 额度服务 | Sub2API、Z.ai |
 
+新装 Luma 会尝试读取本机记录。账号来源可在「设置 → 数据状态 → 账号与额度」连接。
+
+| 本机来源 | 额外可采集的指标 |
+| --- | --- |
+| Claude Code | Token、模型、每日趋势 |
+| Codex | Token、模型、每日趋势，近期日志内的剩余额度与重置时间 |
+| Pi、Prime Agent、Command Code | Token、模型、每日趋势，日志明确记录的美元估算 |
+| WorkBuddy、WorkBuddy Intl.、CodeBuddy | Token、模型、每日趋势，日志明确记录的积分 |
+| Qwen Code | 逐请求日志中的 Token、模型、每日趋势 |
+| Gemini CLI、Antigravity、Grok、Codex Reserve | 从各自的日志与数据库采集用量。Grok 和 Codex Reserve 可读取日志记录的额度 |
+| Qoder Work、Qoder IDE、Qoder CLI、Qoder CLI CN | 分开采集各版本可用的用量、活动或积分 |
+| Hermes、ZCode、Devin、MiniMax Code、MiMoCode、OpenClaw、DeepSeek Harness、OpenCode、Kimi Code、Muse Code | 本地日志或数据库中的用量和模型统计，以来源提供的字段为准 |
+| GitHub Copilot | 可确认的输出 Token 和请求活动 |
+| Grok Bot、豆包 Work | 本机缓存中的会话活动 |
+| Cursor | 团队管理员创建 Admin API Key，再填团队成员邮箱。个人账号可打开官方用量页 |
+| Zed、Sub2API、Z.ai | 使用各服务提供的访问凭据。设置内可查看字段说明和官方入口 |
+| Qwen Work | 自动从已运行且已登录的千问办公客户端读取本机额度 |
+
 并非所有来源都提供 Token、费用、性能、项目或额度历史。Copilot 等部分来源仅有有限的用量数据，额度型来源不会将订阅余额或积分误计为 Token。项目路径汇总目前主要支持 Claude Code 和 Codex，其余适配仍在完善。
 
 ## 安装
 
 **系统要求：** macOS 15 Sequoia 或更新版本，支持 Apple Silicon 和 Intel。
 
-1. 从 GitHub 的 Releases 页面获取 `Luma-0.1.1-macos-universal.dmg`。
+1. 从 GitHub 的 Releases 页面获取当前版本的 macOS 通用 DMG。
 2. 打开 DMG，将 `Luma.app` 拖入 `Applications` 文件夹。
-3. 从应用程序目录打开 Luma。统计目录默认为 `~/.luma`；已有兼容统计数据时，可在 **设置 → 数据状态 → 统计目录 → 选择…** 中指定现有目录。
+3. 从应用程序目录打开 Luma，在 **设置 → 数据状态** 中设置统计来源。
+
+## 本地采集和历史导入
+
+- 全新安装默认开启本机统计采集，无需旧目录。Luma 运行时约每分钟读取已支持的工具日志，统一保存到 `~/.luma`。关闭采集不会删除数据。
+- 有历史才需要点「导入历史…」。选中兼容统计目录后，Luma 只复制允许的文件到 `~/.luma/imported-history`，不修改也不再读取原目录。为避免重复计数，已导入的区间不会再叠加原生用量；旧统计停更过早时，交接区间可能有缺口。
+- 本机数据来自各工具默认位置的日志或数据库。Qwen Code 需要逐请求用量日志。记录缺失时，对应指标显示为 `—`。
+- 远程账号查询由你在设置中启用，凭据保存在 macOS 钥匙串。MiniMax Code 可选择连接订阅专用额度。
+- 项目路径汇总和长期额度历史使用导入记录。各工具的额度或费用取决于可用字段。
 
 当前安装包使用临时签名，尚未经过 Apple Developer ID 签名及公证。如果系统阻止运行，请联系维护者获取正式签名版本，不要关闭系统安全保护。
 
@@ -91,27 +119,27 @@ bash scripts/package-mac.sh
 ```text
 dist/
 ├── Luma.app
-├── Luma-0.1.1-macos-universal.dmg
-└── Luma-0.1.1-macos-universal.dmg.sha256
+├── Luma-0.1.7-macos-universal.dmg
+└── Luma-0.1.7-macos-universal.dmg.sha256
 ```
 
-打包脚本会检查双架构、运行离线自检、验证 35 个菜单栏系统图标及安装映像完整性。测试数据仅用于自检，不进入正式应用界面。
+打包脚本会检查双架构、运行离线自检、验证 35 个菜单栏系统图标及安装映像完整性。安装包内置经校验的 Python 运行时，使用时无需安装 Python。测试数据仅用于自检。
 
 ## 数据与隐私
 
 - 统计处理在本机完成，不向 GitHub 上传个人用量。
-- 不读取原始聊天记录、登录凭证或 API 密钥。
-- 不主动调用第三方额度接口。
+- 本机采集仅读取用量相关日志和数据库。账号查询需要在设置中开启，查询结果只保存必要的统计字段。
 - API 费用为估算值，不代表实际订阅账单；美元、其他币种和原生积分保持独立。
 
 ## 开源协议
 
-Luma 源码采用 [MIT License](LICENSE)。第三方来源、商标及其权利说明见 [ThirdParty.txt](Resources/ThirdParty.txt)。公开版本使用 macOS 内置系统图标，不随包分发第三方品牌图片。
+Luma 源码采用 [MIT License](LICENSE)。第三方来源、商标及其权利说明见 [ThirdParty.txt](Resources/ThirdParty.txt)。公开版本不随包分发第三方品牌图片。
 
 ## 开发进度
 
 - [x] 原生 macOS 界面与菜单栏
 - [x] 35 个统计来源的基础适配与独立离线测试
+- [x] 30 个本机采集来源与 5 个可连接账号来源
 - [x] 四种菜单栏显示样式及系统图标
 - [x] Apple Silicon / Intel 通用安装包
 - [ ] 完善独立数据采集能力

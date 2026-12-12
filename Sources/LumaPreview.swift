@@ -1,6 +1,7 @@
 import SwiftUI
 import Charts
 import AppKit
+import Observation
 
 struct Workbench: View {
     @Bindable var state: PreviewState
@@ -168,21 +169,20 @@ struct Workbench: View {
             .frame(height: state.page == .projects ? 32 : nil)
             .background(state.page == .projects ? wash : .clear, in: Capsule())
             .help(showingCumulative ? "累计统计不受时间范围限制；切回区间恢复选择" : "选择时间范围")
-            if let updated = state.snapshot.modified {
-                TimelineView(.periodic(from: .now, by: 60)) { context in
-                    let stale = context.date.timeIntervalSince(updated) > 300
-                    Text(stale ? "记录较旧" : "已更新")
-                        .font(.caption2).foregroundStyle(stale ? accentText : muted)
-                        .help("更新于 \(dateTime(updated))；本地记录，非实时")
-                        .accessibilityLabel("更新于 \(dateTime(updated))，\(stale ? "记录较旧" : "本地记录")")
+            if let refreshedAt = state.lastManualRefreshAt {
+                let format: Date.FormatStyle = Calendar.current.isDateInToday(refreshedAt)
+                    ? .dateTime.hour().minute().second()
+                    : .dateTime.month().day().hour().minute()
+                let time = refreshedAt.formatted(format)
+                ViewThatFits(in: .horizontal) {
+                    Text("上次刷新 \(time)").fixedSize()
+                    Label(time, systemImage: "clock").fixedSize()
                 }
+                    .font(.caption2).foregroundStyle(muted).monospacedDigit()
+                    .accessibilityLabel("上次刷新 \(time)")
+                    .help("上次手动刷新完成于 \(dateTime(refreshedAt))")
             }
-            if state.page == .projects {
-                Button { if !fixtureMode { state.refresh() } } label: { Image(systemName: "arrow.clockwise").frame(width: 32,height: 32) }
-                    .buttonStyle(ProjectPillStyle()).help(state.snapshot.sourceLine + " · 点击重读").accessibilityLabel("重读本地记录")
-            } else {
-                Button { if !fixtureMode { state.refresh() } } label: { Image(systemName: "arrow.clockwise").frame(width: 28,height: 28) }.buttonStyle(.plain).help(state.snapshot.sourceLine + " · 点击重读").accessibilityLabel("重读本地记录")
-            }
+            RefreshButton(state: state).disabled(fixtureMode)
         }
     }
 
@@ -220,7 +220,7 @@ struct Workbench: View {
         return VStack(alignment: .leading,spacing: 14) {
             metrics
             if state.visibleTools.isEmpty {
-                Card { EmptyState(icon: "square.grid.2x2", message: "暂无可用统计。请先准备本机统计数据，或在设置中管理工具。") }
+                Card { EmptyState(icon: "square.grid.2x2", message: "暂无可用统计。请在设置的「数据状态」中开启采集或导入历史。") }
             }
             if !quotaTools.isEmpty || hasDaily {
                 HStack(alignment: .top,spacing: 12) {
@@ -504,6 +504,53 @@ struct Workbench: View {
     }
 }
 
+private struct RefreshButton: View {
+    let state: PreviewState
+    var iconOnly = false
+
+    private var title: String {
+        if state.importingHistory { return "导入中" }
+        if state.isRefreshing { return "刷新中" }
+        return state.manualRefreshResult?.rawValue ?? "刷新"
+    }
+
+    private var icon: String {
+        switch state.manualRefreshResult {
+        case .updated, .unchanged: "checkmark"
+        case .partial, .failed: "exclamationmark.circle"
+        case nil: "arrow.clockwise"
+        }
+    }
+
+    var body: some View {
+        Button {
+            state.refresh(manually: true)
+        } label: {
+            HStack(spacing: 5) {
+                Group {
+                    if state.isRefreshing || state.importingHistory {
+                        ProgressView().controlSize(.small)
+                    } else {
+                        Image(systemName: icon)
+                    }
+                }.frame(width: 14, height: 14)
+                if !iconOnly { Text(title) }
+            }
+            .font(.system(size: 12, weight: .medium))
+            .foregroundStyle(state.manualRefreshResult == .partial || state.manualRefreshResult == .failed ? accentText : ink)
+            .frame(width: iconOnly ? 18 : 82, height: 20)
+            .fixedSize()
+        }
+        .buttonStyle(.bordered)
+        .buttonBorderShape(.capsule)
+        .disabled(state.isRefreshing || state.importingHistory)
+        .help(state.manualRefreshResult != nil && !state.collectionStatus.isEmpty
+              ? state.collectionStatus : state.snapshot.sourceLine)
+        .accessibilityLabel("刷新统计")
+        .accessibilityValue(title)
+    }
+}
+
 // Native Buttons retain keyboard activation; these styles only change appearance.
 private struct ProjectPillStyle: ButtonStyle {
     var selected = false
@@ -538,6 +585,7 @@ struct SettingsPanel: View {
             ScrollView {
                 VStack(alignment: .leading, spacing: 20) {
                     SoftwareUpdateCard(updates: state.updates)
+                    dataSettings
                     VStack(alignment: .leading, spacing: 8) {
                         Label("菜单栏", systemImage: "menubar.rectangle").font(.headline)
                         Card(padding: 12) {
@@ -640,44 +688,58 @@ struct SettingsPanel: View {
                             }
                         }
                     }
-                    VStack(alignment: .leading, spacing: 8) {
-                        Label("数据状态", systemImage: "clock.arrow.circlepath").font(.headline)
-                        Card(padding: 12) {
-                            VStack(alignment: .leading, spacing: 8) {
-                                HStack { Text(state.snapshot.status).fontWeight(.medium); Spacer(); Button("刷新统计") { state.refresh() }.buttonStyle(.bordered).help("仅重读本地统计，不查询账号或费用。") }
-                                description(state.snapshot.sourceLine)
-                                Divider()
-                                HStack {
-                                    Text("统计目录")
-                                    Spacer()
-                                    Text(state.dataDirectory == LocalSnapshot.defaultDirectory ? "默认目录" : "自定义目录")
-                                        .font(.caption).foregroundStyle(muted)
-                                    Button("选择…") { chooseStatisticsDirectory() }.buttonStyle(.bordered)
-                                }
-                                if state.dataDirectory != LocalSnapshot.defaultDirectory {
-                                    Button("恢复默认目录") { state.setDataDirectory(nil) }.buttonStyle(.borderless)
-                                }
-                                description("默认使用 ~/.luma。选择包含统计汇总文件的目录，仅进行本地读取。")
-                            }
-                        }
-                    }
                 }.padding(1)
             }
             Divider()
             HStack { Spacer(); Button("完成") { dismiss() }.buttonStyle(.borderedProminent).tint(ink).keyboardShortcut(.defaultAction) }
         }.padding(20).frame(width: 500, height: 600).background(.white).foregroundStyle(ink).preferredColorScheme(.light)
     }
-    private func chooseStatisticsDirectory() {
+    private var dataSettings: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Label("数据状态", systemImage: "clock.arrow.circlepath").font(.headline)
+            Card(padding: 12) {
+                VStack(alignment: .leading, spacing: 10) {
+                    HStack {
+                        Text(state.snapshot.status).fontWeight(.medium)
+                        Spacer()
+                        RefreshButton(state: state)
+                    }
+                    description(state.snapshot.sourceLine)
+                    Divider()
+                    Toggle("自动采集本机统计", isOn: Binding(get: { state.nativeCollection }, set: { state.setNativeCollection($0) }))
+                        .toggleStyle(.switch).tint(coral).disabled(state.importingHistory)
+                    description("本机用量保存在 ~/.luma。账号额度可在下方连接。")
+                    if !state.collectionStatus.isEmpty { description(state.collectionStatus) }
+                    Divider()
+                    HStack {
+                        VStack(alignment: .leading, spacing: 3) {
+                            Text("历史统计")
+                            description(state.hasImportedHistory ? "已保存在 ~/.luma" : "已有记录？建议先导入，再开启采集。")
+                        }
+                        Spacer(minLength: 8)
+                        if state.importingHistory { ProgressView().controlSize(.small).accessibilityLabel("正在导入历史") }
+                        Button("导入历史…", action: chooseHistoryDirectory)
+                            .buttonStyle(.bordered).disabled(state.hasImportedHistory || state.importingHistory)
+                    }
+                    if let message = state.importStatus { description(message) }
+                }
+            }
+            CollectorConnectionCard(state: state)
+        }
+    }
+    private func chooseHistoryDirectory() {
         let panel = NSOpenPanel()
-        panel.title = "选择统计目录"
-        panel.message = "请选择包含本地统计汇总文件的文件夹。"
+        panel.title = "导入历史统计"
+        panel.prompt = "导入"
+        panel.message = "选择包含统计汇总的文件夹。只复制到 Luma，不改动原文件。"
         panel.canChooseFiles = false
         panel.canChooseDirectories = true
         panel.allowsMultipleSelection = false
         panel.canCreateDirectories = false
         panel.showsHiddenFiles = true
-        panel.directoryURL = FileManager.default.fileExists(atPath: state.dataDirectory.path) ? state.dataDirectory : FileManager.default.homeDirectoryForCurrentUser
-        if panel.runModal() == .OK, let url = panel.url { state.setDataDirectory(url) }
+        panel.directoryURL = FileManager.default.homeDirectoryForCurrentUser
+        guard panel.runModal() == .OK, let url = panel.url else { return }
+        state.importHistory(from: url)
     }
     private var selectedQuota: Quota? { Tool.registry.first { $0.id == state.statusQuotaToolID }.flatMap { state.snapshot.quota($0) } }
     private var quotaPeriodOptions: [String] {
@@ -692,6 +754,90 @@ struct SettingsPanel: View {
         Text(text).font(.caption).foregroundStyle(muted).fixedSize(horizontal: false, vertical: true)
     }
 }
+private struct CollectorConnectionCard: View {
+    let state: PreviewState
+    @State private var selection = ExtendedCollector.Connection.cursor
+    @State private var fields: [String: String] = [:]
+    @State private var message: String?
+    @State private var showZedCredentials = false
+
+    private var connected: Bool { state.collectorConnections.contains(selection.rawValue) }
+    private var region: String {
+        guard let field = selection.fields.first(where: { !$0.choices.isEmpty }) else { return "" }
+        return fields[field.id] ?? field.choices.first ?? ""
+    }
+
+    var body: some View {
+        Label("账号与额度", systemImage: "link").font(.headline)
+        Card(padding: 12) {
+            VStack(alignment: .leading, spacing: 8) {
+                Picker("工具", selection: $selection) {
+                    ForEach(ExtendedCollector.Connection.allCases) { source in
+                        Text(source.title).tag(source)
+                    }
+                }
+                Text(selection.instruction).font(.caption).foregroundStyle(muted)
+                HStack(spacing: 14) {
+                    if let url = selection.keyPage(region: region) { Link("打开密钥管理页", destination: url) }
+                    if let url = selection.accountPage { Link("查看官方用量", destination: url) }
+                }.font(.caption)
+                if selection == .qwenwork {
+                    Toggle("自动读取本机额度", isOn: Binding(get: { connected }, set: { change(disconnect: !$0) }))
+                        .toggleStyle(.switch).tint(coral)
+                } else if connected {
+                    HStack {
+                        Text("已启用查询")
+                        Spacer()
+                        Button("断开连接", role: .destructive) { change(disconnect: true) }
+                    }
+                } else if selection == .zed {
+                    DisclosureGroup("我已有 Zed Cloud 凭据", isExpanded: $showZedCredentials) { connectionForm }
+                } else {
+                    connectionForm
+                }
+                if let message { Text(message).font(.caption).foregroundStyle(accentText) }
+            }.onChange(of: selection) { _, _ in
+                fields = [:]
+                message = nil
+                showZedCredentials = false
+            }
+        }
+    }
+
+    private var connectionForm: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            ForEach(selection.fields) { field in
+                if !field.choices.isEmpty {
+                    Picker(field.title, selection: Binding(get: { fields[field.id] ?? field.choices.first ?? "" },
+                                                           set: { fields[field.id] = $0 })) {
+                        ForEach(field.choices, id: \.self) { Text(field.choiceTitle($0)).tag($0) }
+                    }
+                } else {
+                    let value = Binding(get: { fields[field.id, default: ""] }, set: { fields[field.id] = $0 })
+                    if field.secret {
+                        SecureField(field.title, text: value)
+                    } else {
+                        TextField(field.title, text: value)
+                    }
+                }
+            }
+            Button("连接") { change(disconnect: false) }
+                .disabled(selection.fields.contains { $0.required && fields[$0.id, default: ""].trimmingCharacters(in: .whitespacesAndNewlines).isEmpty })
+        }
+    }
+
+    private func change(disconnect: Bool) {
+        do {
+            if disconnect { try state.disconnectCollector(selection) }
+            else { try state.connectCollector(selection, fields: fields) }
+            fields = [:]
+            message = nil
+        } catch {
+            message = error.localizedDescription
+        }
+    }
+}
+
 struct MenuPanel: View {
     @Bindable var state: PreviewState
     var open: (Page,Tool?) -> Void
@@ -705,22 +851,21 @@ struct MenuPanel: View {
                 PulseMark().frame(width: 20, height: 17)
                 Text("Luma").font(.system(size: 17, weight: .bold))
                 Spacer()
-                if let updated = state.snapshot.modified {
-                    TimelineView(.periodic(from: .now, by: 60)) { context in
-                        HStack(spacing: 5) {
-                            Circle().fill(context.date.timeIntervalSince(updated) > 300 ? accentText : muted).frame(width: 6, height: 6).accessibilityHidden(true)
-                            Text(updated, style: .relative).monospacedDigit()
-                                .environment(\.locale, Locale(identifier: "zh_CN"))
-                            Text("前更新")
-                        }.font(.caption).foregroundStyle(context.date.timeIntervalSince(updated) > 300 ? accentText : muted)
-                            .help("更新于 \(dateTime(updated)) · 本地数据，非实时")
-                            .accessibilityLabel("更新于 \(dateTime(updated))")
-                    }
+                if let updated = state.snapshot.nativeUsageUpdated {
+                    HStack(spacing: 4) {
+                        Text("用量")
+                        Text(updated, style: .relative).monospacedDigit()
+                            .environment(\.locale, Locale(identifier: "zh_CN"))
+                        Text("前")
+                    }.font(.caption).foregroundStyle(muted)
+                        .help("最近本机用量记录：\(dateTime(updated))，不是额度更新时间")
+                        .accessibilityLabel("最近本机用量记录：\(dateTime(updated))")
+                } else if state.snapshot.modified != nil {
+                    Text("已导入历史").font(.caption).foregroundStyle(muted)
                 } else {
                     Text(state.snapshot.status).font(.caption).foregroundStyle(muted)
                 }
-                Button { state.refresh() } label: { Image(systemName: "arrow.clockwise").frame(width: 28, height: 28) }
-                    .buttonStyle(.borderless).help("重读本地记录").accessibilityLabel("重读本地记录")
+                RefreshButton(state: state, iconOnly: true)
                 Button { state.showSettings = true; open(.overview, nil) } label: { Image(systemName: "gearshape").frame(width: 28, height: 28) }
                     .buttonStyle(.borderless).accessibilityLabel("设置")
             }
@@ -731,7 +876,7 @@ struct MenuPanel: View {
             if !state.visibleTools.isEmpty {
                 if !quotaTools.isEmpty {
                     HStack {
-                        Text("剩余额度").font(.caption.weight(.medium)).foregroundStyle(muted)
+                        Text("额度记录").font(.caption.weight(.medium)).foregroundStyle(muted)
                         Spacer()
                         if quotaTools.count < state.visibleTools.count {
                             Text("\(quotaTools.count)/\(state.visibleTools.count) 个工具").font(.caption2).foregroundStyle(muted)
@@ -765,7 +910,7 @@ struct MenuPanel: View {
                         .font(.caption2).foregroundStyle(muted)
                 }
             } else {
-                EmptyState(icon: "square.grid.2x2", message: "暂无可用统计。请先准备本机统计数据，或在设置中管理工具。")
+                EmptyState(icon: "square.grid.2x2", message: "暂无可用统计。请在设置的「数据状态」中开启采集或导入历史。")
             }
             HStack {
                 Button { state.showSettings = true; open(.overview, nil); state.updates.check() } label: {
@@ -797,6 +942,10 @@ struct MenuPanel: View {
                             HStack(spacing: 5) {
                                 ToolIcon(tool: tool, size: 16)
                                 Text(tool.rawValue).font(.system(size: 13, weight: .semibold)).lineLimit(1).minimumScaleFactor(0.8)
+                                Spacer(minLength: 0)
+                                if quota.historical {
+                                    Text("已导入").font(.caption2).foregroundStyle(muted)
+                                }
                             }
                             if let primary = quota.primary {
                                 HStack(alignment: .firstTextBaseline, spacing: 4) {
@@ -836,22 +985,83 @@ struct MenuPanel: View {
     }
 }
 
-struct MenuRoot: View {
+private struct AttachStatusBar: ViewModifier {
     let state: PreviewState
+    let controller: StatusBarController
     @Environment(\.openWindow) private var openWindow
-    var body: some View {
-        MenuPanel(state: state) { page,tool in
-            state.page = page; if let tool { state.tool = tool }
-            openWindow(id: "workbench")
-            NSApp.activate(ignoringOtherApps: true)
+    func body(content: Content) -> some View {
+        content.onAppear {
+            controller.install(state: state) {
+                openWindow(id: "workbench")
+                NSApp.activate()
+            }
+        }
+    }
+}
+
+@MainActor private final class StatusBarController: NSObject, NSApplicationDelegate {
+    private var item: NSStatusItem?
+    private lazy var popover = NSPopover()
+
+    func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { false }
+
+    func install(state: PreviewState, openWorkbench: @escaping () -> Void) {
+        guard item == nil else { return }
+        let statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
+        statusItem.autosaveName = "LumaQuota"
+        item = statusItem
+        statusItem.button?.target = self
+        statusItem.button?.action = #selector(togglePopover)
+        statusItem.button?.imageScaling = .scaleNone
+        statusItem.button?.imagePosition = .imageLeading
+
+        let content = MenuPanel(state: state) { [weak self] page, tool in
+            self?.popover.close()
+            state.page = page
+            if let tool { state.tool = tool }
+            openWorkbench()
         }
         .fixedSize(horizontal: false, vertical: true)
-        .background(.white).preferredColorScheme(.light)
+        .background(.white)
+        .preferredColorScheme(.light)
+        let host = NSHostingController(rootView: content)
+        host.sizingOptions = [.preferredContentSize]
+        popover.contentViewController = host
+        popover.behavior = .transient
+        popover.appearance = NSAppearance(named: .aqua)
+        updateLabel(state: state)
+    }
+
+    private func updateLabel(state: PreviewState) {
+        guard let button = item?.button else { return }
+        withObservationTracking {
+            let reading = state.statusQuotaReading
+            let style = state.statusQuotaStyle
+            button.image = MenuQuotaLabel.statusImage(for: style.showsToolIcon ? reading?.tool : nil)
+            button.title = reading?.text(for: style) ?? ""
+            button.toolTip = reading?.fullLabel ?? "Luma"
+            button.setAccessibilityLabel(button.toolTip)
+        } onChange: { [weak self, weak state] in
+            Task { @MainActor in
+                guard let state else { return }
+                self?.updateLabel(state: state)
+            }
+        }
+    }
+
+    @objc private func togglePopover() {
+        guard let button = item?.button else { return }
+        if popover.isShown {
+            popover.close()
+        } else {
+            popover.show(relativeTo: button.bounds, of: button, preferredEdge: .minY)
+        }
     }
 }
 
 @main struct LumaApp: App {
     @State private var state: PreviewState
+    @NSApplicationDelegateAdaptor(StatusBarController.self) private var statusBar
     init() {
         if let index = CommandLine.arguments.firstIndex(of: "--render-app-icon"), CommandLine.arguments.indices.contains(index + 1) {
             let mark = PulseMark().frame(width: 580, height: 440)
@@ -868,10 +1078,19 @@ struct MenuRoot: View {
         }
         if CommandLine.arguments.contains("--check-menu-icons") {
             ToolIcon.checkMenuImages()
+            MenuQuotaLabel.checkStatusImages()
             exit(0)
         }
         if CommandLine.arguments.contains("--self-check") {
             Self.checkSnapshot()
+            exit(0)
+        }
+        if CommandLine.arguments.contains("--check-collector") {
+            do { try SourceChecks.checkBundledCollector() }
+            catch {
+                print("FAIL: \(error.localizedDescription)")
+                exit(1)
+            }
             exit(0)
         }
         if CommandLine.arguments.contains("--render-projects") {
@@ -879,7 +1098,7 @@ struct MenuRoot: View {
             exit(0)
         }
         if CommandLine.arguments.contains("--check-projects") {
-            let projects = ProjectStatistics.read(source: LocalSnapshot.preferredDirectory())
+            let projects = LocalSnapshot.readConfigured().projects
             let supported = ProjectStatistics.supported
             print("\(projects.status)；工具覆盖 \(projects.availableTools.count)/\(supported.count)；项目日记录 \(projects.recordCount)")
             for period in Period.allCases {
@@ -890,7 +1109,7 @@ struct MenuRoot: View {
             exit(projects.availableTools.isEmpty ? 1 : 0)
         }
         if CommandLine.arguments.contains("--check-local") {
-            let snapshot = LocalSnapshot.read(directory: LocalSnapshot.preferredDirectory())
+            let snapshot = LocalSnapshot.readConfigured()
             let active = snapshot.activeTools()
             let visible = ToolPreferences().visible(active: active)
             print("Local snapshot: \(snapshot.status); automatic tool coverage \(visible.count)/\(Tool.registry.count)")
@@ -920,14 +1139,10 @@ struct MenuRoot: View {
             Workbench(state: state)
                 .frame(minWidth: 890,minHeight: 540)
                 .toolbarBackground(.hidden, for: .windowToolbar)
+                .modifier(AttachStatusBar(state: state, controller: statusBar))
         }
         .windowStyle(.hiddenTitleBar)
         .defaultSize(width: 1100,height: 720)
-        MenuBarExtra {
-            MenuRoot(state: state)
-        } label: {
-            MenuQuotaLabel(reading: state.statusQuotaReading, style: state.statusQuotaStyle)
-        }.menuBarExtraStyle(.window)
     }
     // CLI-only offscreen fixtures. No application window, collection or cache reads.
     static func renderProjectFixtures() {
@@ -999,7 +1214,7 @@ struct MenuRoot: View {
         precondition(s.summary(.codex,.today,visible: visible).tokens == 0 && s.summary(.codex,.today,visible: visible).cache == nil)
         precondition(s.summary(.grok,.today,visible: [.grok]).tokens == nil && s.summary(.grok,.today,visible: [.grok]).price.usd == nil)
         precondition(a.tokens == 8 && a.knownTools == 3 && a.price.usd == 2 && a.price.cny == 3 && a.speed == nil)
-        precondition(a.price.text == "$2.00" && b.price.text == "—" && a.pricedTools == 2 && b.pricedTools == 0)
+        precondition(a.price.text == "$2.00（部分）" && b.price.text == "—" && a.pricedTools == 2 && b.pricedTools == 0)
         precondition(a.price.sortableUSD == 2 && b.price.sortableUSD == nil)
         precondition(s.quota(.codex)?.short == nil && s.quota(.codex)?.week?.remaining == 0.75 && s.quota(.codex)?.week?.isStale == true)
         precondition(s.summary(.claude,.week,visible: visible).tokens == nil && Period.week.rawValue == "本周")
@@ -1015,8 +1230,27 @@ struct MenuRoot: View {
         let unavailable = LocalSnapshot.decode(Data(#"{"grok":{"ranges":{"today":{"usage_available":false,"models":[{"name":"synthetic","tokens":0,"cost":0}]}}}}"#.utf8))
         precondition(unavailable.summary(.grok,.today,visible: [.grok]).models.count == 1 && unavailable.activeTools().isEmpty)
         precondition(unavailable.summary(.grok,.today,visible: [.grok]).models.first?.tokens == nil && unavailable.summary(.grok,.today,visible: [.grok]).models.first?.price.usd == nil)
+        let quotaRechecked = LocalSnapshot.decode(Data(#"{"claude":{"q5":25,"q_updated":1760000000}}"#.utf8))
+        let quotaChanged = LocalSnapshot.decode(Data(#"{"claude":{"q5":26,"q_updated":1760000000}}"#.utf8))
+        precondition(!quotaRechecked.hasNewData(comparedTo: quotaOnly) && quotaChanged.hasNewData(comparedTo: quotaRechecked))
+        let sameUsage = LocalSnapshot.decode(Data(fixture.utf8), modified: .now)
+        let moreUsage = LocalSnapshot.decode(Data(fixture.replacingOccurrences(of: #""out":1000000"#, with: #""out":1000001"#).utf8), modified: .now)
+        precondition(!sameUsage.hasNewData(comparedTo: s) && moreUsage.hasNewData(comparedTo: sameUsage))
+        print("PASS: 手动刷新比较用量和额度，忽略重复读取的时间戳")
         checkProviderAccounting()
+        checkNativePricing()
         SourceChecks.run()
+        HistoryImport.selfCheck()
+        do {
+            try NativeUsage.selfCheck()
+            try SourceChecks.checkNativeSources()
+            try SourceChecks.checkCollectorProjection()
+        }
+        catch {
+            print("FAIL: \(error.localizedDescription)")
+            exit(1)
+        }
+        Self.checkIndependentUsage()
         let placeholder = LocalSnapshot.decode(Data(#"{"claude":{"ranges":{"today":{"in":1000,"out":500,"cr":0,"cw":0,"cost":2,"models":[{"name":"<synthetic>","in":200,"out":0,"cr":0,"cw":0},{"name":" <Synthetic> ","in":0,"out":100,"cr":0,"cw":0},{"name":"合成","in":0,"out":0,"cr":0,"cw":0,"cost":0},{"name":"real-model","in":800,"out":400,"cr":0,"cw":0}]}}}}"#.utf8))
         for tool in [Tool.claude, .all] {
             let summary = placeholder.summary(tool, .today, visible: [.claude])
@@ -1049,7 +1283,236 @@ struct MenuRoot: View {
         let credits = LocalSnapshot.decode(Data(#"{"workbuddy":{"ranges":{"today":{"in":0,"out":0,"cr":0,"cw":0,"reason":0,"credits":2,"cost":0,"models":[{"name":"credit model","in":0,"out":0,"cr":0,"cw":0,"reason":0,"credits":2,"cost":0}]}}}}"#.utf8))
         let creditSummary = credits.summary(.buddy, .today, visible: [.buddy])
         precondition(credits.activeTools() == [.buddy] && creditSummary.tokens == nil && creditSummary.price.usd == nil && creditSummary.models.first?.tokens == nil && creditSummary.models.first?.price.usd == nil)
+        let aliases = LocalSnapshot.decode(Data(#"""
+        {"claude":{"ranges":{"today":{"models":[
+          {"name":"Fixture-1.2 Sol","in":100,"out":20,"cr":0,"cw":0,"cost":0.10},
+          {"name":"fixture-1.2-sol","in":200,"out":40,"cr":0,"cw":0,"cost":0.20},
+          {"name":"fixture-12-sol","in":80,"out":10,"cr":0,"cw":0}
+        ]}}},"codex":{"ranges":{"today":{"models":[
+          {"name":"fixture-1.2-sol","in":70,"out":10,"cr":0,"cw":0}
+        ]}}}}
+        """#.utf8))
+        let aliasRows = aliases.summary(.all, .today, visible: [.claude, .codex]).models
+        let combined = aliasRows.first { $0.tool == .claude && $0.name == "fixture-1.2-sol" }
+        precondition(aliasRows.count == 3 && aliasRows.filter { $0.name == "fixture-1.2-sol" }.count == 2)
+        precondition(abs((combined?.tokens ?? -1) - 0.00036) < 1e-12 && abs((combined?.price.usd ?? -1) - 0.30) < 1e-12)
         print("PASS: four-provider range and model accounting, Codex subset exclusion, Grok cache creation, USD/CNY separation, collector failure and credit-only activity")
+    }
+    static func checkNativePricing() {
+        let rates = #"{"models":{"openai/gpt-6.2-sol":{"in":2,"out":10,"cache_read":0.1},"openai/gpt-6-luna":{"in":0.1,"out":0.5,"cache_read":0.01}}}"#
+        let pricing = try! JSONDecoder().decode(NativeAPIPricing.self, from: Data(rates.utf8))
+        let now = Date()
+        func event(_ model: String, tool: String = "claude", write: Int = 0, usd: Double? = nil) -> NativeUsage.Event {
+            NativeUsage.Event(tool: tool, date: now, model: model, input: 1_000_000, output: 100_000,
+                              cacheRead: 5_000_000, cacheWrite: write, reasoning: nil, usd: usd)
+        }
+        let sol = event("GPT-6.2 Sol")
+        let luna = event("openai/gpt-6-luna")
+        precondition(pricing.usd(for: sol) == 3.5 && pricing.usd(for: luna) == 0.2)
+        let shortCodex = NativeUsage.Event(tool: "codex", date: now, model: "gpt-6.2-sol", input: 100_000,
+                                           output: 0, cacheRead: 0, cacheWrite: 0, reasoning: nil)
+        precondition(pricing.usd(for: shortCodex) == 0.2 &&
+                     pricing.usd(for: event("gpt-6.2-sol", tool: "codex")) == nil &&
+                     pricing.usd(for: event("gpt-6.2-sol", tool: "pi")) == 3.5 &&
+                     pricing.usd(for: event("gpt-6.2-sol", write: 200)) == nil &&
+                     pricing.usd(for: event("unknown-model")) == nil)
+        var ledger = DailyLedger()
+        let range = ReportRange(.today, now: now)
+        ledger.addNative([sol, luna, event("gpt-6.2-sol", usd: 0.37)], now: now, pricing: pricing)
+        let summary = ledger.independentSummary(.claude, range: range, archived: Summary())!
+        precondition(summary.price.text == "$4.07" && summary.models.first { $0.name == sol.model }?.price.text == "$3.50")
+        precondition(ledger.days(.claude, range: range, visible: [.claude]).last?.price.text == summary.price.text)
+        ledger.addNative([event("unknown-model")], now: now, pricing: pricing)
+        precondition(ledger.independentSummary(.claude, range: range, archived: Summary())?.price.text == "$4.07（部分）")
+        print("PASS: Claude Code 标准费率、模型费用、趋势费用、原有金额与未知费用")
+    }
+
+    static func checkIndependentUsage() {
+        let fm = FileManager.default
+        guard let tempPath = realpath(fm.temporaryDirectory.path, nil) else { preconditionFailure("无法打开测试临时目录") }
+        let temp = URL(fileURLWithPath: String(cString: tempPath), isDirectory: true)
+        free(tempPath)
+        let root = temp.appendingPathComponent("luma-independent-test-\(UUID().uuidString)", isDirectory: true)
+        let source = root.appendingPathComponent("old", isDirectory: true)
+        let base = root.appendingPathComponent("new", isDirectory: true)
+        let logs = root.appendingPathComponent(".claude/projects/fixture", isDirectory: true)
+        let start = Calendar.current.startOfDay(for: Date())
+        let cutoff = start.addingTimeInterval(60)
+        let now = start.addingTimeInterval(3600)
+        let day = ReportRange(.today, now: now).key(now)
+        do {
+            try fm.createDirectory(at: source, withIntermediateDirectories: true)
+            defer { try? fm.removeItem(at: root) }
+            let summary = source.appendingPathComponent("last_usage.json")
+            let ledger = source.appendingPathComponent("ledger.json")
+            try Data(#"{"claude":{"q5":30,"ranges":{"today":{"in":100,"out":0,"cr":0,"cw":0}}},"workbuddy":{"ranges":{"today":{"in":70,"out":0,"cr":0,"cw":0,"reason":0}}}}"#.utf8).write(to: summary)
+            try Data("{\"tools\":{\"claude\":{\"\(day)\":{\"in\":100,\"out\":0,\"cr\":0,\"cw\":0}}}}".utf8).write(to: ledger)
+            for file in [summary, ledger] { try fm.setAttributes([.modificationDate: cutoff], ofItemAtPath: file.path) }
+            try HistoryImport.capture(from: source, into: base, now: cutoff)
+            try fm.moveItem(at: source, to: root.appendingPathComponent("disconnected"))
+            guard let boundary = HistoryImport.cutoff(in: base) else { preconditionFailure("导入时间不存在") }
+            try fm.createDirectory(at: logs, withIntermediateDirectories: true)
+            let formatter = ISO8601DateFormatter()
+            func line(_ id: String, _ date: Date, _ count: Int) -> String {
+                "{\"type\":\"assistant\",\"sessionId\":\"fixture-session\",\"requestId\":\"req-\(id)\",\"timestamp\":\"\(formatter.string(from: date))\",\"message\":{\"id\":\"msg-\(id)\",\"model\":\"claude-fixture\",\"usage\":{\"input_tokens\":\(count),\"output_tokens\":0,\"cache_read_input_tokens\":0,\"cache_creation_input_tokens\":0}}}\n"
+            }
+            let log = logs.appendingPathComponent("fixture-session.jsonl")
+            let historical = line("old", cutoff.addingTimeInterval(-10), 100)
+            let first = line("first", cutoff.addingTimeInterval(10), 25)
+            try Data((historical + first).utf8).write(to: log)
+            let native = try NativeUsage.collect(in: base, home: root, since: boundary, now: now)
+            let snapshot = LocalSnapshot.readIndependent(in: base, native: native, cutoff: boundary, now: now)
+            precondition(snapshot.summary(.claude, .today, visible: [.claude], now: now).tokens == 0.000125)
+            precondition(snapshot.summary(.buddy, .today, visible: [.buddy], now: now).tokens == 0.00007)
+            precondition(snapshot.quota(.claude)?.short?.isStale == true)
+            precondition(snapshot.summary(.claude, .today, visible: [.claude], now: now).models.first?.tokens == 0.000025)
+            let handle = try FileHandle(forWritingTo: log)
+            try handle.seekToEnd()
+            try handle.write(contentsOf: Data(line("second", cutoff.addingTimeInterval(20), 10).utf8))
+            try handle.close()
+            let updated = try NativeUsage.collect(in: base, home: root, since: boundary, now: now)
+            let refreshed = LocalSnapshot.readIndependent(in: base, native: updated, cutoff: boundary, now: now)
+            precondition(refreshed.ledger.days(.claude, range: ReportRange(.today, now: now), visible: [.claude]).first?.tokens == 0.000135)
+            let suite = "luma-independent-fixture.\(UUID().uuidString)"
+            let defaults = UserDefaults(suiteName: suite)!
+            defer { defaults.removePersistentDomain(forName: suite) }
+            defaults.set(source.path, forKey: LocalSnapshot.retiredDirectoryPreferenceKey)
+            let configured = LocalSnapshot.readConfigured(base: base)
+            precondition(configured.independent && configured.activeTools().contains(.buddy))
+            let fresh = LocalSnapshot.readConfigured(base: root.appendingPathComponent("fresh"))
+            precondition(fresh.activeTools().isEmpty && fresh.status == "尚无本地用量")
+            precondition(PreviewState(snapshot: fresh, defaults: defaults).nativeCollection)
+            let oldQuotaState = PreviewState(snapshot: snapshot, defaults: defaults)
+            precondition(oldQuotaState.statusQuotaLabel == nil && snapshot.quota(.claude)?.historical == true)
+            let when = Date().addingTimeInterval(-60)
+            let reset = Int(Date().addingTimeInterval(3600).timeIntervalSince1970)
+            let codexLogs = root.appendingPathComponent(".codex/sessions", isDirectory: true)
+            try fm.createDirectory(at: codexLogs, withIntermediateDirectories: true)
+            let quotaLog = #"{"type":"event_msg","timestamp":"\#(formatter.string(from: when))","payload":{"type":"token_count","rate_limits":{"limit_id":"codex","primary":{"window_minutes":10080,"used_percent":35,"resets_at":\#(reset)}}}}"#
+            try Data((quotaLog + "\n").utf8).write(to: codexLogs.appendingPathComponent("rollout-quota-fixture.jsonl"))
+            let nativeOnly = root.appendingPathComponent("quota-only", isDirectory: true)
+            try HistoryImport.prepareBase(nativeOnly)
+            _ = try NativeUsage.collect(in: nativeOnly, home: root, since: nil)
+            let observedQuota = LocalSnapshot.readConfigured(base: nativeOnly)
+            let quotaWindow = observedQuota.quota(.codex)?.week
+            precondition(quotaWindow?.remaining == 0.65 && quotaWindow?.isStale == false)
+            precondition(quotaWindow?.isStale(at: when.addingTimeInterval(31 * 60)) == true)
+            precondition(observedQuota.summary(.codex, .today, visible: [.codex]).tokens == nil)
+            precondition(PreviewState(snapshot: observedQuota, defaults: defaults).statusQuotaReading?.value == "65%")
+            let quotaFile = codexLogs.appendingPathComponent("rollout-quota-fixture.jsonl")
+            try fm.setAttributes([.modificationDate: when], ofItemAtPath: quotaFile.path)
+            let quotaAfterImport = root.appendingPathComponent("quota-after-import", isDirectory: true)
+            try HistoryImport.prepareBase(quotaAfterImport)
+            let quotaStillFresh = try NativeUsage.collect(in: quotaAfterImport, home: root, since: Date(), coveredTools: ["claude", "codex"])
+            precondition(quotaStillFresh.codexQuotaSamples == (try! NativeUsage.read(in: nativeOnly)).codexQuotaSamples)
+
+            let piHome = root.appendingPathComponent("pi-home", isDirectory: true)
+            let piLogs = piHome.appendingPathComponent(".pi/agent/sessions/fixture", isDirectory: true)
+            let piStore = root.appendingPathComponent("pi-store", isDirectory: true)
+            try fm.createDirectory(at: piLogs, withIntermediateDirectories: true)
+            try HistoryImport.prepareBase(piStore)
+            let piDate = ReportRange(.today).start.addingTimeInterval(60)
+            let piNow = piDate.addingTimeInterval(120)
+            let piMeta = #"{"type":"session","id":"pi-fixture"}"#
+            let piLine = #"{"type":"message","id":"known","timestamp":"\#(formatter.string(from: piDate))","message":{"role":"assistant","model":"gemini-fixture","usage":{"input":100,"output":20,"cacheRead":30,"cacheWrite":4,"reasoningTokens":5,"cost":{"total":0.42}}}}"#
+            let piLog = piLogs.appendingPathComponent("fixture.jsonl")
+            let piData = Data(([piMeta, piLine].joined(separator: "\n") + "\n").utf8)
+            try piData.write(to: piLog)
+            try piData.write(to: piLogs.appendingPathComponent("copy.jsonl"))
+            let piTool = Tool.registry.first { $0.id == "pi" }!
+            let piUsage = try NativeUsage.collect(in: piStore, home: piHome, since: nil, now: piNow)
+            let piSnapshot = LocalSnapshot.readIndependent(in: piStore, native: piUsage, cutoff: nil, now: piNow)
+            let piSummary = piSnapshot.summary(piTool, .today, visible: [piTool], now: piNow)
+            precondition(piUsage.events.count == 1 && piSnapshot.activeTools(now: piNow) == [piTool])
+            precondition(piSummary.tokens == 0.000159 && piSummary.price.usd == 0.42 && piSummary.models.first?.output == 0.000025)
+            precondition(piSnapshot.ledger.days(piTool, range: ReportRange(.today, now: piNow), visible: [piTool]).first?.price.usd == 0.42)
+            let savedPiUsage = try NativeUsage.read(in: piStore)
+            precondition(savedPiUsage.events == piUsage.events)
+            let isolatedArchive = root.appendingPathComponent("claude-only", isDirectory: true)
+            let savedSource = root.appendingPathComponent("disconnected", isDirectory: true)
+            try HistoryImport.capture(from: savedSource, into: isolatedArchive, now: piDate.addingTimeInterval(30))
+            let archiveCutoff = HistoryImport.cutoff(in: isolatedArchive)
+            let freshPi = try NativeUsage.collect(in: isolatedArchive, home: piHome, since: archiveCutoff, coveredTools: ["claude"], now: piNow)
+            precondition(freshPi.events == piUsage.events)
+            let mergedPi = LocalSnapshot.readIndependent(in: isolatedArchive, native: freshPi, cutoff: archiveCutoff, now: piNow)
+            precondition(mergedPi.summary(piTool, .today, visible: [piTool], now: piNow).tokens == 0.000159)
+
+            let costStore = root.appendingPathComponent("pi-cost-store", isDirectory: true)
+            try HistoryImport.prepareBase(costStore)
+            let duplicate = piLogs.appendingPathComponent("copy.jsonl")
+            try fm.removeItem(at: duplicate)
+            let withoutModel = piLine.replacingOccurrences(of: #""model":"gemini-fixture","#, with: "")
+            let badCost = piLine.replacingOccurrences(of: #""id":"known""#, with: #""id":"bad-cost""#)
+                .replacingOccurrences(of: "0.42", with: #""invalid""#)
+            try Data(([piMeta, withoutModel, badCost].joined(separator: "\n") + "\n").utf8).write(to: piLog)
+            let unresolved = try NativeUsage.collect(in: costStore, home: piHome, since: nil, now: piNow)
+            precondition(unresolved.events.count == 2 && unresolved.events.values.first(where: { $0.usd == 0.42 })?.model == nil)
+            let filled = piLine.replacingOccurrences(of: #",\"cost\":{\"total\":0.42}"#, with: "")
+            try Data(([piMeta, filled].joined(separator: "\n") + "\n").utf8).write(to: duplicate)
+            let priced = try NativeUsage.collect(in: costStore, home: piHome, since: nil, now: piNow)
+            precondition(priced.events.values.first(where: { $0.usd == 0.42 })?.model == "gemini-fixture")
+            let pricedView = LocalSnapshot.readIndependent(in: costStore, native: priced, cutoff: nil, now: piNow)
+            let partial = pricedView.ledger.days(piTool, range: ReportRange(.today, now: piNow), visible: [piTool]).first
+            precondition(partial?.tokens == 0.000318 && partial?.price.usd == 0.42 && partial?.price.usdPartial == true)
+            print("PASS: Codex 额度时效、Pi 独立迁移、去重、费用容错及部分费用")
+            for scenario in ["summary-only", "newer-ledger", "newer-summary", "newer-summary-no-cost", "newer-ledger-no-cost"] {
+                let alternate = root.appendingPathComponent("alternate-\(scenario)", isDirectory: true)
+                let imported = root.appendingPathComponent("imported-\(scenario)", isDirectory: true)
+                try fm.createDirectory(at: alternate, withIntermediateDirectories: false)
+                let summaryNewer = scenario.hasPrefix("newer-summary")
+                let summaryCost = scenario == "newer-summary-no-cost" ? "" : ",\"cost\":0.42"
+                let ledgerCost = scenario == "newer-ledger-no-cost" ? "" : ",\"cost\":0.3"
+                let oldSummary = alternate.appendingPathComponent("last_usage.json")
+                let oldModel = scenario == "summary-only" ? "historical-model" : "CLAUDE Fixture"
+                let counters = "{\"in\":\(summaryNewer ? 125 : 100),\"out\":0,\"cr\":0,\"cw\":0\(summaryCost),\"models\":[{\"name\":\"\(oldModel)\",\"in\":60,\"out\":10,\"cr\":30,\"cw\":0,\"cost\":0.12}]}"
+                try Data("{\"claude\":{\"ranges\":{\"today\":\(counters),\"week\":\(counters),\"month\":\(counters)}}}".utf8).write(to: oldSummary)
+                try fm.setAttributes([.modificationDate: cutoff.addingTimeInterval(summaryNewer ? 10 : 0)], ofItemAtPath: oldSummary.path)
+                if scenario != "summary-only" {
+                    let oldLedger = alternate.appendingPathComponent("ledger.json")
+                    try Data("{\"tools\":{\"claude\":{\"\(day)\":{\"in\":\(summaryNewer ? 100 : 125),\"out\":0,\"cr\":0,\"cw\":0\(ledgerCost)}}}}".utf8).write(to: oldLedger)
+                    try fm.setAttributes([.modificationDate: cutoff.addingTimeInterval(summaryNewer ? 0 : 10)], ofItemAtPath: oldLedger.path)
+                }
+                try HistoryImport.capture(from: alternate, into: imported, now: cutoff)
+                let handoff = HistoryImport.cutoff(in: imported)
+                precondition(handoff == cutoff.addingTimeInterval(scenario == "summary-only" ? 0 : 10))
+                let usage = try NativeUsage.collect(in: imported, home: root, since: handoff, now: now)
+                let result = LocalSnapshot.readIndependent(in: imported, native: usage, cutoff: handoff, now: now)
+                let expectedUSD = ["newer-ledger", "newer-summary-no-cost"].contains(scenario) ? 0.3 : 0.42
+                for period in Period.allCases {
+                    let summary = result.summary(.claude, period, visible: [.claude], now: now)
+                    let daily = result.ledger.days(.claude, range: ReportRange(period, now: now), visible: [.claude]).last
+                    precondition(summary.tokens == 0.000135 && daily?.tokens == summary.tokens, "\(scenario)/\(period): Token")
+                    if scenario == "summary-only" {
+                        precondition(summary.models.count == 2 && summary.models.contains { $0.name == oldModel && $0.tokens == 0.0001 })
+                        precondition(summary.models.contains { $0.name == "claude-fixture" && $0.tokens == 0.000035 })
+                    } else {
+                        let model = summary.models.first
+                        precondition(summary.models.count == 1 && model?.name == "claude-fixture")
+                        // 较晚的交接时间已覆盖第一条原生事件。账本多出的 Token 没有模型明细。
+                        precondition(abs((model?.tokens ?? -1) - 0.00011) < 1e-12 &&
+                                     abs((model?.input ?? -1) - 0.00007) < 1e-12 && model?.output == 0.00001)
+                        precondition(model?.price.usd == 0.12 && model?.price.usdPartial == true &&
+                                     abs((model?.cache ?? -1) - 0.30) < 1e-12)
+                    }
+                    precondition(summary.price.usd == expectedUSD && summary.price.usdPartial && daily?.price.text == summary.price.text,
+                                 "\(scenario)/\(period): 已知费用不丢失也不重复叠加")
+                }
+                let archiveOnly = LocalSnapshot.readIndependent(in: imported, native: nil, cutoff: handoff, now: now)
+                for period in Period.allCases {
+                    let summary = archiveOnly.summary(.claude, period, visible: [.claude], now: now)
+                    let day = archiveOnly.ledger.days(.claude, range: ReportRange(period, now: now), visible: [.claude]).last
+                    precondition(summary.tokens == (scenario == "summary-only" ? 0.0001 : 0.000125) && day?.tokens == summary.tokens,
+                                 "\(scenario)/\(period): 无原生事件时也使用同一历史基准")
+                    precondition(summary.price.usd == expectedUSD && summary.price.usdPartial == scenario.hasSuffix("-no-cost") && day?.price.text == summary.price.text)
+                    precondition(summary.models.contains { $0.name == oldModel })
+                }
+            }
+            print("PASS: 今日、本周、本月历史及同名模型合并；Token、部分费用和加权缓存命中率")
+            print("PASS: 旧目录断开、遗留目录偏好、仅摘要历史、导入期间更新及采集去重")
+        } catch {
+            print("FAIL: 独立采集合成验证失败：\(error.localizedDescription)")
+            exit(1)
+        }
     }
     static func checkProjectStatistics() {
         let fixture = #"""

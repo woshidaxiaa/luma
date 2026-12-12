@@ -1,5 +1,7 @@
 import SwiftUI
 import Charts
+import ImageIO
+import Darwin
 
 let coral = Color(red: 229/255, green: 80/255, blue: 56/255)
 let ink = Color(red: 32/255, green: 33/255, blue: 36/255)
@@ -10,94 +12,158 @@ let accentText = Color(red: 0.69, green: 0.21, blue: 0.14)
 
 struct PulseMark: View {
     var monochrome = false
+    static func path(width w: CGFloat, height h: CGFloat) -> Path {
+        Path { p in
+            p.move(to: CGPoint(x: w*0.12,y: h*0.77))
+            p.addCurve(to: CGPoint(x: w*0.42,y: h*0.43), control1: CGPoint(x: w*0.30,y: h*0.95), control2: CGPoint(x: w*0.27,y: h*0.20))
+            p.addCurve(to: CGPoint(x: w*0.67,y: h*0.65), control1: CGPoint(x: w*0.53,y: h*0.52), control2: CGPoint(x: w*0.53,y: h*0.85))
+            p.addCurve(to: CGPoint(x: w*0.88,y: h*0.13), control1: CGPoint(x: w*0.77,y: h*0.51), control2: CGPoint(x: w*0.83,y: h*0.24))
+        }
+    }
     var body: some View {
         GeometryReader { g in
             let w = g.size.width, h = g.size.height
-            Path { p in
-                p.move(to: CGPoint(x: w*0.12,y: h*0.77))
-                p.addCurve(to: CGPoint(x: w*0.42,y: h*0.43), control1: CGPoint(x: w*0.30,y: h*0.95), control2: CGPoint(x: w*0.27,y: h*0.20))
-                p.addCurve(to: CGPoint(x: w*0.67,y: h*0.65), control1: CGPoint(x: w*0.53,y: h*0.52), control2: CGPoint(x: w*0.53,y: h*0.85))
-                p.addCurve(to: CGPoint(x: w*0.88,y: h*0.13), control1: CGPoint(x: w*0.77,y: h*0.51), control2: CGPoint(x: w*0.83,y: h*0.24))
-            }.stroke(LinearGradient(colors: monochrome ? [.primary,.primary] : [Color(red: 1, green: 0.52, blue: 0.32), coral], startPoint: .bottomLeading, endPoint: .topTrailing), style: StrokeStyle(lineWidth: h*0.24, lineCap: .round, lineJoin: .round))
+            Self.path(width: w, height: h)
+                .stroke(LinearGradient(colors: monochrome ? [.primary,.primary] : [Color(red: 1, green: 0.52, blue: 0.32), coral], startPoint: .bottomLeading, endPoint: .topTrailing), style: StrokeStyle(lineWidth: h*0.24, lineCap: .round, lineJoin: .round))
         }.accessibilityHidden(true)
     }
 }
 struct Brand: View {
     var body: some View { HStack(spacing: 8) { PulseMark().frame(width: 37,height: 30); Text("Luma").font(.system(size: 27,weight: .bold,design: .default)).tracking(-1) }.accessibilityElement(children: .combine) }
 }
-// 使用 macOS 内置的 SF Symbols，不随应用分发第三方品牌图片。
+// 品牌图标只来自本机，不随安装包分发。
 @MainActor struct ToolIcon: View {
     let tool: Tool
     var size: CGFloat = 20
-    // MenuBarExtra 会直接使用 NSImage 的原生尺寸，而不一定保留 SwiftUI 的 frame。
-    private static let menuImages: [String: NSImage] = Dictionary(uniqueKeysWithValues: Tool.registry.compactMap { tool in
+    private static let installedBundleIDs = [
+        "claude": "com.anthropic.claudefordesktop", "codex": "com.openai.codex", "codex_reserve": "com.openai.codex",
+        "cursor": "com.todesktop.230313mzl4w4u92", "zed": "dev.zed.Zed", "workbuddy": "com.tencent.workbuddy.mac"
+    ]
+    private static let localImages: [String: NSImage] = Dictionary(uniqueKeysWithValues: Tool.registry.compactMap { tool in
+        let path = LocalSnapshot.defaultDirectory.appendingPathComponent("tool-icons/\(tool.id).png")
+        let fd = Darwin.open(path.path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)
+        if fd >= 0 {
+            defer { Darwin.close(fd) }
+            var file = stat()
+            if fstat(fd, &file) == 0, file.st_mode & S_IFMT == S_IFREG, (1...2_097_152).contains(file.st_size),
+               let data = try? FileHandle(fileDescriptor: fd, closeOnDealloc: false).read(upToCount: Int(file.st_size)),
+               let source = CGImageSourceCreateWithData(data as CFData, nil),
+               CGImageSourceGetType(source) as String? == "public.png",
+               let properties = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any],
+               let width = properties[kCGImagePropertyPixelWidth] as? Int,
+               let height = properties[kCGImagePropertyPixelHeight] as? Int,
+               (1...1024).contains(width), (1...1024).contains(height),
+               let image = CGImageSourceCreateImageAtIndex(source, 0, nil) {
+                return (tool.id, NSImage(cgImage: image, size: NSSize(width: width, height: height)))
+            }
+        }
+        guard let bundleID = installedBundleIDs[tool.id],
+              let url = NSWorkspace.shared.urlForApplication(withBundleIdentifier: bundleID) else { return nil }
+        return (tool.id, NSWorkspace.shared.icon(forFile: url.path))
+    })
+    private static let localMenuImages = localImages.compactMapValues { source in
+        makeMenuImage(source, label: nil, template: false)
+    }
+    private static let systemMenuImages: [String: NSImage] = Dictionary(uniqueKeysWithValues: Tool.registry.compactMap { tool in
         guard let source = NSImage(systemSymbolName: tool.icon, accessibilityDescription: tool.rawValue),
-              let image = makeMenuImage(source) else { return nil }
-        image.isTemplate = true
+              let image = makeMenuImage(source, label: tool.rawValue, template: true) else { return nil }
         return (tool.id, image)
     })
-    private static func makeMenuImage(_ source: NSImage) -> NSImage? {
-        let size = NSSize(width: 16, height: 16)
-        var sourceRect = NSRect(origin: .zero, size: source.size)
-        guard let cgImage = source.cgImage(forProposedRect: &sourceRect, context: nil, hints: nil) else { return nil }
-        let image = NSImage(size: size)
-        for scale in [1, 2] {
-            let pixels = 16 * scale
-            guard let context = CGContext(data: nil, width: pixels, height: pixels, bitsPerComponent: 8,
-                                          bytesPerRow: 0, space: CGColorSpaceCreateDeviceRGB(),
-                                          bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue) else { return nil }
-            let factor = min(CGFloat(pixels) / CGFloat(cgImage.width), CGFloat(pixels) / CGFloat(cgImage.height))
+    private static func makeMenuImage(_ source: NSImage, label: String?, template: Bool) -> NSImage? {
+        guard let cgImage = source.cgImage(forProposedRect: nil, context: nil, hints: nil) else { return nil }
+        return statusArtwork(size: NSSize(width: 16, height: 16), label: label, template: template) { context, rect in
+            let factor = min(rect.width / CGFloat(cgImage.width), rect.height / CGFloat(cgImage.height))
             let width = CGFloat(cgImage.width) * factor, height = CGFloat(cgImage.height) * factor
-            context.interpolationQuality = .high
-            context.draw(cgImage, in: CGRect(x: (CGFloat(pixels) - width) / 2, y: (CGFloat(pixels) - height) / 2, width: width, height: height))
-            guard let rendered = context.makeImage() else { return nil }
-            let rep = NSBitmapImageRep(cgImage: rendered)
-            rep.size = size
-            image.addRepresentation(rep)
+            context.draw(cgImage, in: CGRect(x: rect.midX - width / 2, y: rect.midY - height / 2, width: width, height: height))
         }
-        image.size = size
-        image.isTemplate = source.isTemplate
-        return image
     }
-    static func menuImage(for tool: Tool) -> NSImage? { menuImages[tool.id] }
+    static func menuImage(for tool: Tool) -> NSImage? { localMenuImages[tool.id] ?? systemMenuImages[tool.id] }
+
     static func checkMenuImages() {
         for tool in Tool.registry {
-            guard let image = menuImage(for: tool) else { preconditionFailure("缺少菜单栏图标：\(tool.id)") }
+            guard let image = systemMenuImages[tool.id] else { preconditionFailure("缺少菜单栏图标：\(tool.id)") }
             precondition(image.size == NSSize(width: 16, height: 16) && image.isTemplate)
             precondition(image.representations.count == 2)
             precondition(Set(image.representations.map(\.pixelsWide)) == [16, 32])
             precondition(image.representations.allSatisfy { $0.pixelsWide == $0.pixelsHigh && $0.size == image.size })
         }
-        print("PASS: \(Tool.registry.count) 个菜单栏系统图标，16pt，1x/2x 像素表示")
+        let sample = NSImage(systemSymbolName: "cube", accessibilityDescription: nil)!
+        let brand = makeMenuImage(sample, label: nil, template: false)
+        precondition(brand?.isTemplate == false && brand?.size == NSSize(width: 16, height: 16))
+        print("PASS: \(Tool.registry.count) 个菜单栏备用符号和本机图标绘制，16pt，1x/2x 像素表示")
     }
     var body: some View {
-        Image(systemName: tool.icon).font(.system(size: size))
-            .frame(width: size, height: size).accessibilityHidden(true)
+        Group {
+            if let image = Self.localImages[tool.id] {
+                Image(nsImage: image).resizable().scaledToFit()
+            } else {
+                Image(systemName: tool.icon).font(.system(size: size))
+            }
+        }.frame(width: size, height: size).accessibilityHidden(true)
     }
 }
+
+// 固定点尺寸并提供两种像素密度，避免菜单栏重新排版时改变绘制坐标。
+private func statusArtwork(size: NSSize, label: String?, template: Bool = true, draw: (CGContext, CGRect) -> Void) -> NSImage? {
+    let image = NSImage(size: size)
+    for scale in [1, 2] {
+        guard let context = CGContext(data: nil, width: Int(size.width) * scale, height: Int(size.height) * scale,
+                                      bitsPerComponent: 8, bytesPerRow: 0, space: CGColorSpaceCreateDeviceRGB(),
+                                      bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue) else { return nil }
+        context.scaleBy(x: CGFloat(scale), y: CGFloat(scale))
+        context.interpolationQuality = .high
+        draw(context, CGRect(origin: .zero, size: size))
+        guard let rendered = context.makeImage() else { return nil }
+        let rep = NSBitmapImageRep(cgImage: rendered)
+        rep.size = size
+        image.addRepresentation(rep)
+    }
+    image.accessibilityDescription = label
+    image.isTemplate = template
+    return image
+}
+
 @MainActor struct MenuQuotaLabel: View {
     let reading: MenuQuotaReading?
     let style: MenuQuotaStyle
     var isDemo = false
 
-    private static let pulseImage: NSImage = {
-        let renderer = ImageRenderer(content: PulseMark(monochrome: true).frame(width: 18, height: 15).foregroundStyle(.black))
-        renderer.scale = 2
-        let image = renderer.nsImage ?? NSImage(systemSymbolName: "waveform.path", accessibilityDescription: "Luma")!
-        image.size = NSSize(width: 18, height: 15)
-        image.isTemplate = true
-        return image
-    }()
+    private static let pulseImage = statusArtwork(size: NSSize(width: 18, height: 16), label: "Luma") { context, rect in
+        context.translateBy(x: 0, y: rect.height - 1)
+        context.scaleBy(x: 1, y: -1)
+        context.addPath(PulseMark.path(width: 18, height: 14).cgPath)
+        context.setStrokeColor(gray: 0, alpha: 1)
+        context.setLineWidth(2.75)
+        context.setLineCap(.round)
+        context.setLineJoin(.round)
+        context.strokePath()
+    } ?? NSImage(systemSymbolName: "waveform", accessibilityDescription: "Luma")!
+
+    static func statusImage(for tool: Tool?) -> NSImage { tool.flatMap(ToolIcon.menuImage(for:)) ?? pulseImage }
+
+    static func checkStatusImages() {
+        for tool in [nil] + Tool.registry.map(Optional.some) {
+            let image = statusImage(for: tool)
+            let width = tool == nil ? 18 : 16
+            let reps = image.representations.compactMap { $0 as? NSBitmapImageRep }
+            precondition(image.size == NSSize(width: width, height: 16))
+            precondition(Set(reps.map(\.pixelsWide)) == [width, width * 2])
+            for rep in reps {
+                let scale = rep.pixelsWide / width
+                precondition(rep.pixelsHigh == 16 * scale)
+                precondition((0..<rep.pixelsWide).contains { x in
+                    (0..<rep.pixelsHigh).contains { y in (rep.colorAt(x: x, y: y)?.alphaComponent ?? 0) > 0 }
+                })
+            }
+        }
+        print("PASS: 菜单栏 Luma 标志及工具标志，1x/2x 像素表示与可见像素")
+    }
     var body: some View {
         Group {
             if let reading {
                 let text = (isDemo ? "演示 · " : "") + reading.text(for: style)
-                if style.showsToolIcon {
-                    Label { Text(text).monospacedDigit() } icon: {
-                        Image(nsImage: ToolIcon.menuImage(for: reading.tool) ?? Self.pulseImage)
-                    }
-                        .labelStyle(.titleAndIcon)
-                } else {
+                HStack(spacing: 4) {
+                    Image(nsImage: Self.statusImage(for: style.showsToolIcon ? reading.tool : nil))
                     Text(text).monospacedDigit()
                 }
             } else if isDemo {
@@ -142,7 +208,7 @@ struct QuotaGauge: View {
     var body: some View {
         Card {
             VStack(alignment: .leading,spacing: 12) {
-                Text((showToolName ? tool.rawValue + " · " : "") + (quota?.primary?.label ?? "") + "剩余额度").font(.headline)
+                Text((showToolName ? tool.rawValue + " · " : "") + (quota?.primary?.label ?? "") + (quota?.historical == true ? "历史额度" : "剩余额度")).font(.headline)
                 if let q = quota {
                     if let balance = q.balance {
                         Text(balance).font(.system(size: 26, weight: .semibold)).foregroundStyle(accentText).monospacedDigit()
@@ -230,8 +296,8 @@ private struct DailyBarPlot: View {
     @State private var hoveredDate: Date?
     @State private var tooltipHeight: CGFloat = 62
 
-    private func formatted(_ amount: Double?) -> String {
-        guard let amount else { return "暂无记录" }
+    private func formatted(_ day: DailyStat) -> String {
+        guard let amount = value(day) else { return "暂无记录" }
         if title.hasPrefix("Token") {
             let scaled: Double
             let unit: String
@@ -244,7 +310,7 @@ private struct DailyBarPlot: View {
             }
             return scaled.formatted(.number.precision(.fractionLength(0...2))) + " " + unit + " Token"
         }
-        return "$" + amount.formatted(.number.precision(.fractionLength(2...6)))
+        return "$" + amount.formatted(.number.precision(.fractionLength(2...6))) + (day.price.usdPartial ? "（部分）" : "")
     }
 
     var body: some View {
@@ -255,7 +321,7 @@ private struct DailyBarPlot: View {
                     BarMark(x: .value("日期", day.date, unit: .day), y: .value(title, v))
                         .foregroundStyle(coral.opacity(hoveredDate == day.date ? 1 : 0.8))
                         .accessibilityLabel(Text(range.key(day.date)))
-                        .accessibilityValue(Text(formatted(v)))
+                        .accessibilityValue(Text(formatted(day)))
                     if v == 0 { PointMark(x: .value("日期", day.date, unit: .day), y: .value(title, v)).foregroundStyle(coral) }
                 }
             }
@@ -289,7 +355,7 @@ private struct DailyBarPlot: View {
                                 let tooltipY = min(max(preferredY, halfHeight + 4), max(halfHeight + 4, geometry.size.height - halfHeight - 4))
                                 VStack(alignment: .leading, spacing: 5) {
                                     Text(range.key(day.date)).font(.caption).foregroundStyle(muted)
-                                    Text(formatted(value(day))).font(.system(size: 14, weight: .semibold)).monospacedDigit()
+                                    Text(formatted(day)).font(.system(size: 14, weight: .semibold)).monospacedDigit()
                                     if day.expectedTools > 1 {
                                         let isCost = title.hasPrefix("USD")
                                         Text("\(isCost ? "USD" : "Token") 覆盖 \(isCost ? day.pricedTools : day.knownTools)/\(day.expectedTools) 工具").font(.caption2).foregroundStyle(muted)

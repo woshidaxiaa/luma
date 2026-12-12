@@ -2,8 +2,8 @@
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
-VERSION=0.1.1
-BUILD=43
+VERSION=0.1.7
+BUILD=61
 OUTPUT="${1:-$ROOT/dist}"
 APP="$OUTPUT/Luma.app"
 DMG="$OUTPUT/Luma-$VERSION-macos-universal.dmg"
@@ -29,6 +29,10 @@ done
 iconutil -c icns "$STAGE/Luma.iconset" -o "$APP_STAGE/Contents/Resources/AppIcon.icns"
 cp "$BIN" "$APP_STAGE/Contents/MacOS/Luma"
 cp "$ROOT/Resources/ThirdParty.txt" "$APP_STAGE/Contents/Resources/ThirdParty.txt"
+ditto "$ROOT/Resources/Collector" "$APP_STAGE/Contents/Resources/Collector"
+python3 "$ROOT/scripts/prepare-collector-runtime.py" "$APP_STAGE/Contents/Resources/CollectorRuntime"
+RUNTIME="$APP_STAGE/Contents/Resources/CollectorRuntime"
+PYTHONHOME="$RUNTIME" "$RUNTIME/bin/python3.14" -sSPB "$ROOT/scripts/check-collector.py"
 cp "$ROOT/LICENSE" "$APP_STAGE/Contents/Resources/LICENSE"
 cp "$ROOT/README.md" "$APP_STAGE/Contents/Resources/README.md"
 cat > "$APP_STAGE/Contents/Info.plist" <<PLIST
@@ -54,6 +58,7 @@ codesign --force --sign - "$APP_STAGE"
 codesign --verify --deep --strict "$APP_STAGE"
 "$APP_STAGE/Contents/MacOS/Luma" --check-menu-icons
 "$APP_STAGE/Contents/MacOS/Luma" --self-check
+"$APP_STAGE/Contents/MacOS/Luma" --check-collector
 ln -s /Applications "$STAGE/image/Applications"
 hdiutil create -volname "Luma" -srcfolder "$STAGE/image" -format UDZO "$DMG"
 hdiutil verify "$DMG"

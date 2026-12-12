@@ -18,7 +18,7 @@ struct Tool: Identifiable, Hashable {
     static let reserve = Tool(id: "codex_reserve", rawValue: "Codex Reserve", icon: "cube", schema: .codex)
     static let registry: [Tool] = [.claude, .codex, .grok, .buddy] + [
         ("gemini", "Gemini CLI", "sparkles", UsageSchema.gemini),
-        ("antigravity", "Antigravity", "circle.hexagongrid", .provider),
+        ("antigravity", "Antigravity", "circle.hexagongrid", .gemini),
         ("cursor", "Cursor", "cursorarrow", .provider),
         ("copilot", "GitHub Copilot", "chevron.left.forwardslash.chevron.right", .outputOnly),
         ("devin", "Devin", "person.crop.circle", .workbuddy),
@@ -117,7 +117,7 @@ enum Page: String, CaseIterable, Identifiable {
 }
 
 // Decode only the statistical fields used by Luma. Unknown fields are ignored.
-private struct Performance: Decodable {
+private struct Performance: Decodable, Equatable {
     let tps, ttft, n, o, g: Double?
     let models: [String: ModelPerformance]?
     var speed: Double? { (n ?? 0) > 0 ? valid(tps) : nil }
@@ -128,19 +128,20 @@ private struct Performance: Decodable {
         return matches.count == 1 ? matches.first?.value : nil
     }
 }
-private struct ModelPerformance: Decodable {
+private struct ModelPerformance: Decodable, Equatable {
     let tps, ttft, n: Double?
     var speed: Double? { (n ?? 0) > 0 ? valid(tps) : nil }
 }
-private struct ModelStat: Decodable {
+private struct ModelStat: Decodable, Equatable {
     let name: String?
+    let cost_partial: Bool?
     let `in`, out, cr, cw, cached, thoughts, reason, tokens, cost, cost_cny, credits: Double?
 }
-private struct RangeStat: Decodable {
+private struct RangeStat: Decodable, Equatable {
     let `in`, out, cr, cw, cached, thoughts, reason, tokens, hit, cost, cost_cny, credits: Double?
     let sessions, calls, requests, usage_calls: Double?
     let coverage: String?
-    let usage_available: Bool?
+    let usage_available, cost_partial: Bool?
     let models: [ModelStat]?
     let perf: Performance?
     func hasPositiveCounters(_ tool: Tool) -> Bool {
@@ -158,7 +159,7 @@ private struct RangeStat: Decodable {
         }
     }
 }
-private struct PeriodRanges: Decodable {
+private struct PeriodRanges: Decodable, Equatable {
     let today, week, month: RangeStat?
     subscript(_ period: Period) -> RangeStat? {
         switch period { case .today: today; case .week: week; case .month: month }
@@ -192,9 +193,9 @@ private struct Provider: Decodable {
     let q5_stale, q7_stale, qf_stale, p5_stale, pw_stale: Bool?
     let window: String?
     let available, stale: Bool?
-    let updated, remaining_pct, remaining, expires_at: Double?
+    let updated, remaining_pct, remaining, expires_at, balance_usd: Double?
     let windows: [QuotaReading]?
-    let quota: QuotaPayload?
+    var quota: QuotaPayload?
     let usage: UsageEnvelope?
     var effectiveRanges: PeriodRanges? { ranges ?? usage?.ranges ?? quota?.usage?.ranges }
 }
@@ -242,14 +243,91 @@ private func timestamp(_ value: Double?) -> Date? {
 struct Price {
     var usd: Double? = nil
     var cny: Double? = nil
-    var text: String { usd.map { String(format: "$%.2f", $0) } ?? "—" }
+    var usdPartial = false
+    var text: String { usd.map { String(format: "$%.2f", $0) + (usdPartial ? "（部分）" : "") } ?? "—" }
     // 仅按界面展示的美元金额排序，不换算其他币种。
     var sortableUSD: Double? { usd }
+    // 摘要和账本覆盖重叠，只补缺失币种，不叠加两份历史费用。
+    func fillingMissing(from older: Price) -> Price {
+        Price(usd: usd ?? older.usd, cny: cny ?? older.cny,
+              usdPartial: usdPartial || (usd == nil && older.usd != nil))
+    }
     static func subtotal(_ prices: [Price]) -> Price {
         func total(_ values: [Double?]) -> Double? { let v = values.compactMap { $0 }; return v.isEmpty ? nil : valid(v.reduce(0,+)) }
-        return Price(usd: total(prices.map(\.usd)), cny: total(prices.map(\.cny)))
+        return Price(usd: total(prices.map(\.usd)), cny: total(prices.map(\.cny)), usdPartial: prices.contains(where: \.usdPartial))
     }
 }
+struct NativeAPIPricing: Decodable, Sendable {
+    private struct Rate: Decodable, Sendable {
+        let `in`, out, cache_read: Double?
+        let canonical_slug: String?
+    }
+    private let models: [String: Rate]
+    private let modelIDs: [String: String]
+
+    private enum CodingKeys: String, CodingKey { case models }
+
+    init(from decoder: any Decoder) throws {
+        let fields = try decoder.container(keyedBy: CodingKeys.self)
+        self.init(models: try fields.decode([String: Rate].self, forKey: .models))
+    }
+
+    private init(models: [String: Rate]) {
+        self.models = models
+        var candidates: [String: Set<String>] = [:]
+        for (id, rate) in models where !id.hasPrefix("~") {
+            if let leaf = id.split(separator: "/").last {
+                candidates[String(leaf), default: []].insert(id)
+            }
+            // Batch and other special variants may share the standard model's slug.
+            if let slug = rate.canonical_slug, !id.contains(":") {
+                candidates[slug, default: []].insert(id)
+                if let leaf = slug.split(separator: "/").last {
+                    candidates[String(leaf), default: []].insert(id)
+                }
+            }
+        }
+        modelIDs = candidates.compactMapValues { $0.count == 1 ? $0.first : nil }
+    }
+
+    static let bundled: Self? = {
+        func read(_ name: String) -> Self? {
+            guard let url = Bundle.main.url(forResource: name, withExtension: "json", subdirectory: "Collector"),
+                  let data = try? Data(contentsOf: url) else { return nil }
+            return try? JSONDecoder().decode(Self.self, from: data)
+        }
+        let catalog = read("pricing")
+        let overrides = read("pricing_overrides")
+        guard catalog != nil || overrides != nil else { return nil }
+        let models = (catalog?.models ?? [:]).merging(overrides?.models ?? [:]) { base, override in
+            Rate(in: override.in ?? base.in, out: override.out ?? base.out,
+                 cache_read: override.cache_read ?? base.cache_read,
+                 canonical_slug: base.canonical_slug)
+        }
+        return Self(models: models)
+    }()
+
+    func usd(for event: NativeUsage.Event) -> Double? {
+        // 缓存写入或长上下文可能适用专用费率，只有合计计数时保留缺失。
+        guard event.cacheWrite == 0,
+              let name = event.model?.lowercased().split(whereSeparator: \.isWhitespace).joined(separator: "-"),
+              let id = models[name] != nil ? name : modelIDs[name],
+              let rate = models[id] else { return nil }
+        // Codex 的主采集路径会逐请求处理专用价和去重。离线回退仅支持已核实的标准费率。
+        let standardOpenAI = ["openai/gpt-6.2-sol", "openai/gpt-6-luna"].contains(id)
+        if event.tool == "codex" && (!standardOpenAI || event.input + event.cacheRead > 272_000) {
+            return nil
+        }
+        func amount(_ count: Int, _ rate: Double?) -> Double? {
+            if count == 0 { return 0 }
+            return valid(rate).flatMap { $0 > 0 ? Double(count) * $0 / 1_000_000 : nil }
+        }
+        guard let input = amount(event.input, rate.in), let output = amount(event.output, rate.out),
+              let cache = amount(event.cacheRead, rate.cache_read) else { return nil }
+        return valid(input + output + cache).flatMap { $0 > 0 ? $0 : nil }
+    }
+}
+
 private func isDisplayModel(_ name: String) -> Bool {
     let normalized = name.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
     return normalized != "<synthetic>" && normalized != "合成"
@@ -257,6 +335,42 @@ private func isDisplayModel(_ name: String) -> Bool {
 struct Model: Identifiable {
     let id: String, name: String, tool: Tool
     let tokens: Double?, input: Double?, output: Double?, price: Price, speed: Double?, ttft: Double?, cache: Double?
+    var cacheInput: Double? = nil
+
+    static func mergingAliases(_ rows: [Model]) -> [Model] {
+        // 摘要可能记录展示名，本机日志则记录模型 ID。统一空格和大小写，保留版本号等标识。
+        let grouped = Dictionary(grouping: rows.filter { isDisplayModel($0.name) }) { row in
+            row.name.lowercased().split(whereSeparator: \.isWhitespace).joined(separator: "-")
+        }
+        return grouped.keys.sorted().compactMap { key in
+            grouped[key].flatMap { combined($0, preferredName: key) }
+        }
+    }
+
+    private static func combined(_ rows: [Model], preferredName: String) -> Model? {
+        guard let first = rows.first(where: { $0.name == preferredName }) ?? rows.first else { return nil }
+        guard rows.count > 1 else { return first }
+        func sum(_ field: KeyPath<Model, Double?>) -> Double? {
+            let values = rows.compactMap { $0[keyPath: field] }
+            return values.isEmpty ? nil : valid(values.reduce(0, +))
+        }
+        var price = Price.subtotal(rows.map(\.price))
+        if price.usd != nil && rows.contains(where: {
+            $0.price.usd == nil && positive($0.tokens, $0.input, $0.output, $0.price.cny)
+        }) {
+            price.usdPartial = true
+        }
+        let measuredCache = rows.compactMap { row -> (hits: Double, input: Double)? in
+            guard let cache = row.cache, let input = row.cacheInput else { return nil }
+            return (cache * input, input)
+        }
+        let cacheInput = measuredCache.reduce(0) { $0 + $1.input }
+        let hits = measuredCache.reduce(0) { $0 + $1.hits }
+        return Model(id: first.id, name: first.name, tool: first.tool,
+                     tokens: sum(\.tokens), input: sum(\.input), output: sum(\.output), price: price,
+                     speed: rows.lazy.compactMap(\.speed).first, ttft: rows.lazy.compactMap(\.ttft).first,
+                     cache: ratio(hits, cacheInput), cacheInput: cacheInput)
+    }
 }
 struct Summary {
     var models: [Model] = []
@@ -272,9 +386,14 @@ struct Summary {
 }
 struct QuotaWindow {
     let remaining: Double, reset: Date?, updated: Date?, stale: Bool
-    var isStale: Bool { stale || updated == nil || (reset.map { $0 <= Date() } ?? false) }
+    var maximumAge: TimeInterval? = nil
+    func isStale(at now: Date) -> Bool {
+        guard let updated, updated <= now, !stale, reset.map({ $0 > now }) ?? true else { return true }
+        return maximumAge.map { now.timeIntervalSince(updated) > $0 } ?? false
+    }
+    var isStale: Bool { isStale(at: Date()) }
     var resetText: String { reset.map { "重置 " + dateTime($0) } ?? "重置时间未知" }
-    var status: String { isStale ? "可能过期" : "历史记录" }
+    var status: String { isStale ? "可能过期" : (maximumAge == nil ? "历史记录" : "最近读数") }
 }
 struct NamedQuota: Identifiable {
     let id, label: String
@@ -284,6 +403,7 @@ struct Quota {
     let short, week: QuotaWindow?
     var extra: [NamedQuota] = []
     var balance: String? = nil
+    var historical = false
     var windows: [NamedQuota] {
         [short.map { NamedQuota(id: "5h", label: "5 小时", window: $0) }, week.map { NamedQuota(id: "week", label: "每周", window: $0) }].compactMap { $0 } + extra
     }
@@ -319,7 +439,7 @@ struct ReportRange {
 }
 
 // History contains remaining percentages, unlike the used percentages in last_usage.
-private struct HistoryPoint: Decodable {
+private struct HistoryPoint: Decodable, Equatable {
     let timestamp: Double?
     let claudeFiveHourRemaining, claudeWeekRemaining, claudeFableWeekRemaining, codexWeekRemaining: Double?
 }
@@ -335,6 +455,7 @@ struct HistorySample: Identifiable {
 struct QuotaHistory {
     private var points: [HistoryPoint] = []
     var status = "历史文件不可用"
+    fileprivate func hasDifferentSamples(from previous: Self) -> Bool { points != previous.points }
     static func decode(_ data: Data) -> Self {
         guard let payload = try? JSONDecoder().decode(HistoryPayload.self, from: data) else { return Self(status: "历史格式不兼容") }
         return Self(points: payload.points, status: "已读取")
@@ -363,15 +484,16 @@ struct QuotaHistory {
 
 // Ledger fields are raw token counts. Codex in includes cached, out includes reason.
 // Costs are estimated USD (cost) and native CNY (cost_cny), never converted here.
-private struct LedgerProjectNames: Decodable {
+private struct LedgerProjectNames: Decodable, Equatable {
     let names: [String]
     init(from decoder: Decoder) throws {
         names = (try? decoder.singleValueContainer().decode([String].self)) ?? []
     }
 }
-private struct LedgerDay: Decodable {
-    let `in`, out, cr, cw, reason, thoughts, cost, cost_cny, credits, sessions, calls, requests: Double?
+private struct LedgerDay: Decodable, Equatable {
+    let `in`, out, cr, cw, reason, thoughts, total_tokens, cost, cost_cny, credits, sessions, calls, requests: Double?
     let projects: LedgerProjectNames?
+    let cost_partial: Bool?
     func tokens(_ tool: Tool) -> Double? {
         let total: Double?
         switch tool.schema {
@@ -379,7 +501,7 @@ private struct LedgerDay: Decodable {
         case .codex, .qoderIDE, .qoderWork: total = sumFields(self.in, out)
         case .gemini: total = sumFields(self.in, out, thoughts)
         case .workbuddy: total = sumFields(self.in, out, cr, cw, reason ?? 0)
-        case .grok, .provider: total = sumFields(self.in, out, cr, cw, reason)
+        case .grok, .provider: total = sumFields(self.in, out, cr, cw, reason) ?? valid(total_tokens)
         case .qoderCLI: total = sumFields(self.in, out, cr, cw)
         case .outputOnly, .activityOnly, nil: return nil
         }
@@ -397,14 +519,21 @@ private struct LedgerDay: Decodable {
         case .activityOnly, nil: return false
         }
     }
+    func hasUsage(_ tool: Tool) -> Bool { hasPositiveCounters(tool) || positive(cost, cost_cny) }
     func hasCreditActivity(_ tool: Tool) -> Bool { hasPositiveCounters(tool) && tokens(tool) == nil }
     func price(_ tool: Tool) -> Price {
         let total = tokens(tool)
         func known(_ v: Double?) -> Double? { valid(v).flatMap { $0 > 0 || total == 0 ? $0 : nil } }
-        return Price(usd: known(cost), cny: known(cost_cny))
+        return Price(usd: known(cost), cny: known(cost_cny), usdPartial: cost_partial == true && known(cost) != nil)
     }
 }
 private struct LedgerPayload: Decodable { let tools: RegisteredStats<[String: LedgerDay]> }
+private struct CollectorProjection: Decodable {
+    let version: Int, captured: Double
+    let usage: Payload
+    let ledger: LedgerPayload
+    let errors: [String: String]
+}
 struct DailyStat: Identifiable {
     let date: Date, tokens: Double?, price: Price, knownTools: Int, pricedTools: Int, expectedTools: Int
     let creditActivity: Bool
@@ -440,7 +569,7 @@ struct ProjectSummary: Identifiable {
 // The producer's token_total uses the same five counters for Claude and Codex
 // cache days and models. Omitted counters are zero, but an entirely missing or
 // malformed counter set is not evidence of zero usage.
-private struct ProjectCounters: Decodable, Equatable {
+private struct ProjectCounters: Decodable, Hashable {
     let tokens: Double?
     private enum CodingKeys: String, CodingKey { case `in`, out, cr, cw, reason }
     init(from decoder: Decoder) throws {
@@ -454,7 +583,7 @@ private struct ProjectCounters: Decodable, Equatable {
         tokens = counts.isEmpty ? nil : valid(counts.reduce(0, +))
     }
 }
-private struct CachedProjectDay: Decodable, Equatable {
+private struct CachedProjectDay: Decodable, Hashable {
     let tokens: Double?, cost: Double?, models: [String: ProjectCounters]
     private enum CodingKeys: String, CodingKey { case cost, models }
     init(from decoder: Decoder) throws {
@@ -466,7 +595,7 @@ private struct CachedProjectDay: Decodable, Equatable {
         models = (try? c.decode([String: ProjectCounters].self, forKey: .models)) ?? [:]
     }
 }
-private struct CachedProjectEntry: Decodable, Equatable {
+private struct CachedProjectEntry: Decodable, Hashable {
     let proj: String?, days: [String: CachedProjectDay]?
     // Each cache entry is one session, per _PROJECT_SOURCES. Its key is not retained.
 }
@@ -498,6 +627,7 @@ struct ProjectStatistics {
     // requires record deduplication beyond the verified statistical fields.
     static let supported: [Tool] = [.claude, .codex]
     private var contributions: [ProjectContribution] = []
+    private var entryHashes: [Tool: [Int]] = [:]
     var status = "项目统计缓存不可用"
     private(set) var availableTools: Set<Tool> = []
 
@@ -528,14 +658,21 @@ struct ProjectStatistics {
         formatter.dateFormat = "yyyy-MM-dd"
         formatter.isLenient = false
         for tool in supported {
+            var hashes: [Int] = []
             for (session, entry) in (entries[tool] ?? []).enumerated() {
                 guard let path = entry.proj, path.hasPrefix("/"), !path.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { continue }
+                var validDays: [String: CachedProjectDay] = [:]
                 for (key, day) in entry.days ?? [:] {
                     guard let date = formatter.date(from: key), formatter.string(from: date) == key else { continue }
                     result.contributions.append(ProjectContribution(tool: tool, path: path, date: date, session: session, day: day))
                     result.availableTools.insert(tool)
+                    validDays[key] = day
+                }
+                if !validDays.isEmpty {
+                    hashes.append(CachedProjectEntry(proj: path, days: validDays).hashValue)
                 }
             }
+            if !hashes.isEmpty { result.entryHashes[tool] = hashes.sorted() }
         }
         if result.contributions.isEmpty { result.status = "缓存无可归属的项目统计" }
         return result
@@ -677,6 +814,7 @@ struct ProjectStatistics {
         return result
     }
     var recordCount: Int { contributions.count }
+    fileprivate func hasDifferentData(from previous: Self) -> Bool { entryHashes != previous.entryHashes }
     func hasActivity(_ tool: Tool, now: Date = Date()) -> Bool {
         contributions.contains { $0.tool == tool && $0.date <= now }
     }
@@ -712,9 +850,153 @@ struct ProjectStatistics {
     }
 }
 
+private struct NativeCounts: Equatable {
+    var input = 0.0, output = 0.0, cacheRead = 0.0, cacheWrite = 0.0
+    var credits = 0.0
+    private var recordedUSD = 0.0
+    private var unpriced = false
+    static func == (lhs: Self, rhs: Self) -> Bool {
+        // 同一组费用以不同顺序求和时，允许浮点尾差。
+        func sameTotal(_ a: Double, _ b: Double) -> Bool {
+            abs(a - b) <= max(abs(a), abs(b)) * 1e-12
+        }
+        return lhs.input == rhs.input && lhs.output == rhs.output && lhs.cacheRead == rhs.cacheRead &&
+            lhs.cacheWrite == rhs.cacheWrite && lhs.unpriced == rhs.unpriced &&
+            sameTotal(lhs.credits, rhs.credits) && sameTotal(lhs.recordedUSD, rhs.recordedUSD)
+    }
+    var price: Price { Price(usd: recordedUSD > 0 ? valid(recordedUSD) : nil, usdPartial: unpriced && recordedUSD > 0) }
+    var total: Double { input + output + cacheRead + cacheWrite }
+    var tokens: Double? { total > 0 ? total : nil }
+    var hasActivity: Bool { total > 0 || credits > 0 || recordedUSD > 0 }
+    var cacheInput: Double { input + cacheRead + cacheWrite }
+    var cacheRatio: Double? { ratio(cacheRead, cacheInput) }
+    mutating func add(_ event: NativeUsage.Event) {
+        input += Double(event.input); output += Double(event.output)
+        cacheRead += Double(event.cacheRead); cacheWrite += Double(event.cacheWrite)
+        credits += event.credits ?? 0
+        if let usd = event.usd { recordedUSD += usd }
+        else if event.input > 0 || event.output > 0 || event.cacheRead > 0 || event.cacheWrite > 0 || positive(event.credits) { unpriced = true }
+    }
+    mutating func add(_ other: Self) {
+        input += other.input; output += other.output
+        cacheRead += other.cacheRead; cacheWrite += other.cacheWrite
+        credits += other.credits
+        recordedUSD += other.recordedUSD
+        unpriced = unpriced || other.unpriced
+    }
+}
+
 struct DailyLedger {
     private var payload: LedgerPayload?
+    private var collected: [Tool: [String: LedgerDay]] = [:]
+    private var native: [Tool: [String: NativeCounts]] = [:]
+    private var nativeModels: [Tool: [String: [String: NativeCounts]]] = [:]
+    private var archiveDay: String?
+    private var archiveDaily: [Tool: Summary] = [:]
+    private var preferArchivedSummary = false
+    var modified: Date?
     var status = "账本文件不可用"
+    fileprivate func hasDifferentData(from previous: Self) -> Bool {
+        native != previous.native || nativeModels != previous.nativeModels || collected != previous.collected ||
+            payload?.tools.entries != previous.payload?.tools.entries || archiveDay != previous.archiveDay ||
+            preferArchivedSummary != previous.preferArchivedSummary
+    }
+    mutating func addArchivedDay(_ day: String, summaries: [Tool: Summary], summaryDate: Date) {
+        archiveDay = day
+        archiveDaily = summaries
+        preferArchivedSummary = modified.map { $0 < summaryDate } ?? true
+    }
+    func hasArchivedUsage(_ tool: Tool) -> Bool {
+        payload?.tools.entries[tool]?.values.contains {
+            positive($0.tokens(tool), $0.credits, $0.price(tool).usd, $0.price(tool).cny)
+        } == true
+    }
+    fileprivate mutating func addCollected(_ data: LedgerPayload, tools: Set<Tool>) {
+        collected = data.tools.entries.filter { tools.contains($0.key) }
+        if !collected.isEmpty { status = "已读取" }
+    }
+    fileprivate mutating func preferCollectedCodex() {
+        native.removeValue(forKey: .codex)
+        nativeModels.removeValue(forKey: .codex)
+    }
+    fileprivate func hasUnpricedCollectedDays(_ tool: Tool, range: ReportRange) -> Bool {
+        range.days.contains { day in
+            guard let row = collected[tool]?[range.key(day)] else { return false }
+            let price = row.price(tool)
+            return price.usdPartial || (price.usd == nil && positive(row.tokens(tool), row.credits, price.cny))
+        }
+    }
+    private func entries(_ tool: Tool) -> [String: LedgerDay] {
+        (payload?.tools.entries[tool] ?? [:]).merging(collected[tool] ?? [:]) { old, new in
+            new.hasUsage(tool) ? new : old
+        }
+    }
+    mutating func addNative(_ events: [NativeUsage.Event], now: Date, pricing: NativeAPIPricing? = .bundled) {
+        let range = ReportRange(.today, now: now)
+        let sources = Dictionary(uniqueKeysWithValues: Tool.registry.map { ($0.id, $0) })
+        for var event in events {
+            guard let tool = sources[event.tool] else { continue }
+            if event.usd == nil { event.usd = pricing?.usd(for: event) }
+            let day = range.key(event.date)
+            native[tool, default: [:]][day, default: NativeCounts()].add(event)
+            if let model = event.model, isDisplayModel(model) {
+                nativeModels[tool, default: [:]][day, default: [:]][model, default: NativeCounts()].add(event)
+            }
+        }
+        if !native.isEmpty { status = "已读取" }
+    }
+    func independentSummary(_ tool: Tool, range: ReportRange, archived: Summary) -> Summary? {
+        guard NativeUsage.toolIDs.contains(tool.id) else { return nil }
+        var measured: [Double] = [], prices: [Price] = [], models: [String: NativeCounts] = [:]
+        var local = NativeCounts(), hasNative = false
+        for date in range.days {
+            let day = range.key(date)
+            let old = payload?.tools.entries[tool]?[day]
+            if let tokens = old?.tokens(tool) { measured.append(tokens) }
+            if let old { prices.append(old.price(tool)) }
+            if let counts = native[tool]?[day] {
+                hasNative = true
+                local.add(counts)
+                for (name, model) in nativeModels[tool]?[day] ?? [:] {
+                    models[name, default: NativeCounts()].add(model)
+                }
+            }
+        }
+        var ledgerPrice = Price.subtotal(prices)
+        if ledgerPrice.usd != nil && range.days.contains(where: {
+            guard let row = payload?.tools.entries[tool]?[range.key($0)] else { return false }
+            let price = row.price(tool)
+            return price.usd == nil && positive(row.tokens(tool), row.credits, price.cny)
+        }) { ledgerPrice.usdPartial = true }
+        guard hasNative || archived.tokens != nil || !measured.isEmpty else { return nil }
+        let useSummary = archived.tokens != nil && (preferArchivedSummary || measured.isEmpty)
+        let history = useSummary ? archived.tokens.map { $0 * 1_000_000 } : (measured.isEmpty ? nil : measured.reduce(0, +))
+        let historicalPrice = useSummary ? archived.price.fillingMissing(from: ledgerPrice) : ledgerPrice.fillingMissing(from: archived.price)
+        if !hasNative {
+            var result = archived
+            result.tokens = useSummary ? archived.tokens : history.map { $0 / 1_000_000 }
+            result.knownTools = result.tokens == nil ? 0 : 1
+            result.price = historicalPrice
+            result.pricedTools = historicalPrice.usd == nil ? 0 : 1
+            return result
+        }
+        let total = local.tokens.map { ($0 + (history ?? 0)) / 1_000_000 } ?? history.map { $0 / 1_000_000 }
+        let nativePrice = local.price
+        var price = Price.subtotal([historicalPrice, nativePrice])
+        if price.usd != nil && ((local.hasActivity && nativePrice.usd == nil) || (positive(history, archived.credits, historicalPrice.cny) && historicalPrice.usd == nil)) {
+            price.usdPartial = true
+        }
+        let rows = models.keys.sorted().compactMap { name -> Model? in
+            guard let m = models[name] else { return nil }
+            return Model(id: "native-\(tool.id)-\(name)", name: name, tool: tool, tokens: m.tokens.map { $0 / 1_000_000 },
+                         input: m.tokens.map { _ in m.input / 1_000_000 }, output: m.tokens.map { _ in m.output / 1_000_000 },
+                         price: m.price, speed: nil, ttft: nil, cache: m.cacheRatio, cacheInput: m.cacheInput)
+        }
+        return Summary(models: rows + archived.models, tokens: total, price: price,
+                       cache: history == nil ? local.cacheRatio : nil,
+                       knownTools: total == nil ? 0 : 1, pricedTools: price.usd == nil ? 0 : 1,
+                       credits: valid(local.credits + (archived.credits ?? 0)).flatMap { $0 > 0 ? $0 : nil })
+    }
     static func decode(_ data: Data) -> Self {
         guard let p = try? JSONDecoder().decode(LedgerPayload.self, from: data) else { return Self(status: "账本格式不兼容") }
         return Self(payload: p, status: "已读取")
@@ -726,11 +1008,12 @@ struct DailyLedger {
         formatter.locale = Locale(identifier: "en_US_POSIX")
         formatter.timeZone = range.calendar.timeZone
         formatter.dateFormat = "yyyy-MM-dd"
-        return payload?.tools.entries[tool]?.contains { key, day in
+        if native[tool]?.values.contains(where: \.hasActivity) == true { return true }
+        return entries(tool).contains { key, day in
             guard let date = formatter.date(from: key), range.key(date) == key, date < range.end else { return false }
             let price = day.price(tool)
             return day.hasPositiveCounters(tool) || positive(price.usd, price.cny)
-        } ?? false
+        }
     }
     func projectActivity(_ tool: Tool, range: ReportRange?, visible: [Tool], now: Date = Date()) -> [ProjectActivity] {
         let calendarRange = range ?? ReportRange(.today, now: now)
@@ -742,7 +1025,7 @@ struct DailyLedger {
         formatter.isLenient = false
         return Tool.selected(tool, in: visible).flatMap { source -> [ProjectActivity] in
             var datesByName: [String: Set<Date>] = [:]
-            for (key, day) in payload?.tools.entries[source] ?? [:] {
+            for (key, day) in entries(source) {
                 guard let date = formatter.date(from: key), formatter.string(from: date) == key,
                       range?.contains(date) ?? (date <= now) else { continue }
                 let names = day.projects?.names ?? []
@@ -758,11 +1041,36 @@ struct DailyLedger {
     }
     func days(_ tool: Tool, range: ReportRange, visible: [Tool]) -> [DailyStat] {
         let tools = Tool.selected(tool, in: visible)
+        let recorded = Dictionary(uniqueKeysWithValues: tools.map { ($0, entries($0)) })
         return range.days.map { day in
-            let entries = tools.compactMap { t in payload?.tools.entries[t]?[range.key(day)].map { (t,$0) } }
-            let known = entries.compactMap { $0.1.tokens($0.0) }
-            let prices = entries.map { $0.1.price($0.0) }
-            return DailyStat(date: day, tokens: known.isEmpty ? nil : valid(known.reduce(0,+)).map { $0/1_000_000 }, price: .subtotal(prices), knownTools: known.count, pricedTools: prices.filter { $0.usd != nil }.count, expectedTools: tools.count, creditActivity: entries.contains { $0.1.hasCreditActivity($0.0) })
+            let key = range.key(day)
+            let entries = tools.map { t in (t, recorded[t]?[key], native[t]?[key]) }
+            let totals = entries.map { tool, old, local -> (Double?, Price, Bool) in
+                let current = collected[tool]?[key]
+                let hasCurrent = current?.hasUsage(tool) ?? false
+                let summary = key == archiveDay && !hasCurrent ? archiveDaily[tool] : nil
+                let ledgerTokens = old?.tokens(tool)
+                let useSummary = summary?.tokens != nil && (preferArchivedSummary || ledgerTokens == nil)
+                let historical = useSummary ? summary?.tokens.map { $0 * 1_000_000 } : ledgerTokens
+                let summaryPrice = summary?.price ?? Price()
+                let ledgerPrice = old?.price(tool) ?? Price()
+                let historicalPrice = useSummary ? summaryPrice.fillingMissing(from: ledgerPrice) : ledgerPrice.fillingMissing(from: summaryPrice)
+                let historicalMissing = historicalPrice.usd == nil && positive(historical, old?.credits, summary?.credits, historicalPrice.cny)
+                guard let local else { return (historical, historicalPrice, historicalMissing) }
+                let nativePrice = local.price
+                let nativeMissing = nativePrice.usd == nil && local.hasActivity
+                var price = Price.subtotal([historicalPrice, nativePrice])
+                if price.usd != nil && (nativeMissing || historicalMissing) { price.usdPartial = true }
+                return (local.tokens.map { $0 + (historical ?? 0) } ?? historical, price, nativeMissing || historicalMissing)
+            }
+            let known = totals.compactMap(\.0)
+            let prices = totals.map(\.1)
+            var price = Price.subtotal(prices)
+            if price.usd != nil && totals.contains(where: { $0.2 }) {
+                price.usdPartial = true
+            }
+            let credits = entries.contains { $0.1?.hasCreditActivity($0.0) == true || ($0.2?.credits ?? 0) > 0 }
+            return DailyStat(date: day, tokens: known.isEmpty ? nil : valid(known.reduce(0,+)).map { $0/1_000_000 }, price: price, knownTools: known.count, pricedTools: prices.filter { $0.usd != nil }.count, expectedTools: tools.count, creditActivity: credits)
         }
     }
 }
@@ -770,37 +1078,123 @@ struct DailyLedger {
 struct LocalSnapshot: Sendable {
     private var payload: Payload? = nil
     private var failedTools: Set<Tool> = []
+    private var collected: [Tool: Provider] = [:]
+    private var collectedAt: Date?
+    private(set) var collectionErrors: Set<String> = []
     var modified: Date? = nil
     var history = QuotaHistory()
     var ledger = DailyLedger()
     var projects = ProjectStatistics()
     var status = "尚未读取"
+    private(set) var independent = false
+    private var codexLogQuota: Quota?
+    private(set) var nativeUsageUpdated: Date?
     var sourceLine: String {
+        if let updated = [nativeUsageUpdated, collectedAt].compactMap({ $0 }).max() { return "本机统计更新于 \(dateTime(updated))" }
+        if independent { return "统计保存在 ~/.luma" }
         guard let modified else { return "本地统计记录 · \(status)" }
         return "本地统计记录 · 更新于 \(dateTime(modified)) · 非实时"
     }
     static var defaultDirectory: URL {
         FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".luma", isDirectory: true)
     }
-    static let directoryPreferenceKey = "luma.statistics.directory.v1"
-    static func preferredDirectory(defaults: UserDefaults = .standard) -> URL {
-        guard let path = defaults.string(forKey: directoryPreferenceKey), path.hasPrefix("/") else { return defaultDirectory }
-        return URL(fileURLWithPath: path, isDirectory: true).standardizedFileURL
-    }
+    static let retiredDirectoryPreferenceKey = "luma.statistics.directory.v1"
     static func read(directory: URL = defaultDirectory) -> LocalSnapshot {
         var s = readUsage(directory: directory)
-        func stableData(_ name: String) -> Data? {
+        func stableData(_ name: String) -> (data: Data, modified: Date)? {
             let url = directory.appendingPathComponent(name)
             guard let before = try? url.resourceValues(forKeys: [.isRegularFileKey, .contentModificationDateKey]), before.isRegularFile == true,
-                  let data = try? Data(contentsOf: url),
+                  let modified = before.contentModificationDate, let data = try? Data(contentsOf: url),
                   let after = try? FileManager.default.attributesOfItem(atPath: url.path),
-                  before.contentModificationDate == after[.modificationDate] as? Date else { return nil }
-            return data
+                  modified == after[.modificationDate] as? Date else { return nil }
+            return (data, modified)
         }
-        if let data = stableData("quota_history.json") { s.history = .decode(data) }
-        if let data = stableData("ledger.json") { s.ledger = .decode(data) }
+        if let file = stableData("quota_history.json") { s.history = .decode(file.data) }
+        if let file = stableData("ledger.json") {
+            s.ledger = .decode(file.data)
+            s.ledger.modified = file.modified
+        }
         s.projects = .read(source: directory)
         return s
+    }
+    // 命令行诊断只读已保存的统计，不启动采集。
+    static func readConfigured(base: URL = defaultDirectory) -> LocalSnapshot {
+        readIndependent(in: base, native: try? NativeUsage.read(in: base), cutoff: HistoryImport.cutoff(in: base))
+            .mergingCollector(ExtendedCollector.read(in: base), enabled: ExtendedCollector.Accounts.enabled(.standard))
+    }
+    // 迁移后只读取 Luma 的存档和本地采集结果，不回访导入来源。
+    static func readIndependent(in directory: URL, native: NativeUsage?, cutoff: Date?, now: Date = Date()) -> LocalSnapshot {
+        let archived = cutoff == nil ? LocalSnapshot() : read(directory: HistoryImport.archive(in: directory))
+        return archived.mergingNative(native, cutoff: cutoff, now: now)
+    }
+    fileprivate var archivedUsageTools: Set<String> {
+        Set(Tool.registry.filter { tool in
+            ledger.hasArchivedUsage(tool) || Period.allCases.contains {
+                let summary = rangeSummary(tool, $0)
+                return positive(summary.tokens, summary.credits, summary.price.usd, summary.price.cny)
+            }
+        }.map(\.id))
+    }
+    fileprivate func mergingNative(_ native: NativeUsage?, cutoff: Date?, now: Date = Date()) -> LocalSnapshot {
+        let coveredTools = cutoff == nil ? [] : archivedUsageTools
+        var snapshot = self
+        snapshot.independent = true
+        if let modified = snapshot.modified, modified <= now {
+            let day = ReportRange(.today, now: modified).key(modified)
+            let summaries = Tool.registry.filter { NativeUsage.toolIDs.contains($0.id) }.map { tool in
+                (tool, snapshot.rangeSummary(tool, .today))
+            }
+            snapshot.ledger.addArchivedDay(day, summaries: Dictionary(uniqueKeysWithValues: summaries), summaryDate: modified)
+        }
+        if let native {
+            let events = native.events.values.filter { event in
+                event.date <= now && (!coveredTools.contains(event.tool) || cutoff.map { event.date > $0 } != false)
+            }
+            snapshot.ledger.addNative(events, now: now)
+            snapshot.nativeUsageUpdated = events.map(\.date).max()
+            var quota = Quota(short: nil, week: nil)
+            for sample in native.codexQuotaSamples where sample.date <= now {
+                let window = QuotaWindow(remaining: 1 - sample.usedPercent / 100, reset: sample.reset,
+                                         updated: sample.date, stale: false, maximumAge: 30 * 60)
+                switch sample.windowMinutes {
+                case 300: quota = Quota(short: window, week: quota.week, extra: quota.extra)
+                case 10_080: quota = Quota(short: quota.short, week: window, extra: quota.extra)
+                default:
+                    quota.extra.append(NamedQuota(id: "codex-\(sample.windowMinutes)", label: "\(sample.windowMinutes) 分钟", window: window))
+                }
+            }
+            if !quota.windows.isEmpty { snapshot.codexLogQuota = quota }
+        }
+        snapshot.status = snapshot.activeTools(now: now).isEmpty ? "尚无本地用量" : "已读取"
+        return snapshot
+    }
+    func mergingCollector(_ data: Data?, enabled: Set<String>, now: Date = Date()) -> LocalSnapshot {
+        guard let data, let incoming = try? JSONDecoder().decode(CollectorProjection.self, from: data),
+              incoming.version == 1, let captured = timestamp(incoming.captured),
+              captured <= now.addingTimeInterval(300) else { return self }
+        let available = ExtendedCollector.localIDs.union(["codex"]).union(enabled.intersection(ExtendedCollector.connectedIDs))
+        var current = LocalSnapshot()
+        for (tool, record) in incoming.usage.entries where available.contains(tool.id) {
+            var record = record
+            if tool.id == "minimax", !enabled.contains(tool.id) { record.quota = nil }
+            current.collected[tool] = record
+        }
+        let supported = Set(Tool.registry.filter { available.contains($0.id) })
+        current.ledger.addCollected(incoming.ledger, tools: supported)
+        let observed = current.activeTools(now: now)
+        let useCanonicalCodex = current.collected[.codex] != nil &&
+            (observed.contains(.codex) || observed.contains(.reserve))
+        var updated = self
+        updated.collected = current.collected.filter { observed.contains($0.key) }
+        if useCanonicalCodex {
+            updated.collected[.codex] = current.collected[.codex]
+            updated.ledger.preferCollectedCodex()
+        }
+        updated.collectedAt = observed.isEmpty ? nil : captured
+        updated.ledger.addCollected(incoming.ledger, tools: supported)
+        updated.collectionErrors = Set(incoming.errors.keys.filter { available.contains($0) })
+        updated.status = updated.activeTools(now: now).isEmpty ? "尚无本地用量" : "已读取"
+        return updated
     }
     private static func readUsage(directory: URL) -> LocalSnapshot {
         let url = directory.appendingPathComponent("last_usage.json")
@@ -822,19 +1216,45 @@ struct LocalSnapshot: Sendable {
         guard available || !failed.isEmpty else { return LocalSnapshot(status: "无可用统计范围") }
         return snapshot
     }
-    private func provider(_ tool: Tool) -> Provider? { payload?.entries[tool == .reserve ? .codex : tool] }
+    private func provider(_ tool: Tool, collectedFirst: Bool = true) -> Provider? {
+        if collectedFirst, let local = collected[tool] { return local }
+        return payload?.entries[tool == .reserve ? .codex : tool]
+    }
     private func ranges(_ tool: Tool) -> PeriodRanges? {
         guard let p = provider(tool) else { return nil }
-        if tool == .reserve { return p.reserve_ranges }
+        if tool == .reserve { return collected[tool] != nil ? p.ranges : p.reserve_ranges }
         if tool.id == "grok_bot", let usage = p.quota?.usage?.ranges { return usage }
         return p.effectiveRanges
     }
-    private func failed(_ tool: Tool) -> Bool { failedTools.contains(tool == .reserve ? .codex : tool) }
+    private func failed(_ tool: Tool) -> Bool { collected[tool] == nil && failedTools.contains(tool == .reserve ? .codex : tool) }
+    func hasNewData(comparedTo previous: Self) -> Bool {
+        if ledger.hasDifferentData(from: previous.ledger) || history.hasDifferentSamples(from: previous.history) ||
+            projects.hasDifferentData(from: previous.projects) {
+            return true
+        }
+        return Tool.registry.contains { tool in
+            if ranges(tool) != previous.ranges(tool) { return true }
+            let currentQuota = quota(tool), previousQuota = previous.quota(tool)
+            let staleSuffix = " · 可能过期"
+            func balance(_ quota: Quota?) -> String? {
+                guard let text = quota?.balance else { return nil }
+                return text.hasSuffix(staleSuffix) ? String(text.dropLast(staleSuffix.count)) : text
+            }
+            return balance(currentQuota) != balance(previousQuota) ||
+                !(currentQuota?.windows ?? []).elementsEqual(previousQuota?.windows ?? []) { current, old in
+                    current.id == old.id && current.label == old.label &&
+                        current.window.remaining == old.window.remaining && current.window.reset == old.window.reset
+                }
+        }
+    }
     func quota(_ tool: Tool) -> Quota? {
+        if tool == .codex, let codexLogQuota { return codexLogQuota }
         guard let p = provider(tool) else { return nil }
+        let historical = independent && collected[tool] == nil
         func window(_ used: Double?, _ reset: Double?, _ stale: Bool?, updated: Double? = nil) -> QuotaWindow? {
             guard let used = valid(used), used <= 100 else { return nil }
-            return QuotaWindow(remaining: 1-used/100, reset: timestamp(reset), updated: timestamp(updated ?? p.q_updated), stale: stale == true)
+            return QuotaWindow(remaining: 1-used/100, reset: timestamp(reset), updated: timestamp(updated ?? p.q_updated),
+                               stale: historical || stale == true, maximumAge: collected[tool] == nil ? nil : 30 * 60)
         }
         var q = Quota(short: nil, week: nil)
         switch tool.id {
@@ -872,12 +1292,16 @@ struct LocalSnapshot: Sendable {
                 if let amount = valid(p.remaining) {
                     let units = Set((p.segments ?? []).compactMap(\.unit))
                     let unit = units == ["credits"] ? " 积分" : units == ["requests"] ? " 次" : ""
-                    let stale = p.stale == true || timestamp(p.updated) == nil || (timestamp(p.expires_at).map { $0 <= Date() } ?? false)
+                    let stale = historical || p.stale == true || (timestamp(p.updated).map { Date().timeIntervalSince($0) > 1800 } ?? true) || (timestamp(p.expires_at).map { $0 <= Date() } ?? false)
                     q.balance = "剩余 \(amount.formatted())\(unit)\(stale ? " · 可能过期" : "")"
                 }
             }
         default:
             let nested = p.quota
+            if p.available == true, let balance = valid(p.balance_usd) {
+                let stale = historical || p.stale == true || (timestamp(p.updated).map { Date().timeIntervalSince($0) > 1800 } ?? true)
+                q.balance = "余额 \(balance.formatted(.currency(code: "USD")))\(stale ? " · 可能过期" : "")"
+            }
             if nested?.available == true || (nested == nil && p.available == true) {
                 for (index, reading) in (nested?.windows ?? p.windows ?? []).enumerated() where reading.usage_known != false {
                     // Zed 的 cycle 是时间进度，不是使用额度。
@@ -889,6 +1313,7 @@ struct LocalSnapshot: Sendable {
                 }
             }
         }
+        q.historical = historical
         return q.windows.isEmpty && q.balance == nil ? nil : q
     }
     func activeTools(now: Date = Date()) -> Set<Tool> {
@@ -905,17 +1330,35 @@ struct LocalSnapshot: Sendable {
             }
         })
     }
-    func summary(_ tool: Tool, _ period: Period, visible: [Tool]) -> Summary {
-        if let modified, ReportRange(period, now: modified).start != ReportRange(period).start { return Summary() }
+    func summary(_ tool: Tool, _ period: Period, visible: [Tool], now: Date = Date()) -> Summary {
+        let range = ReportRange(period, now: now)
+        let matchesPeriod = modified.map { ReportRange(period, now: $0).start == range.start } ?? true
+        func part(_ source: Tool) -> Summary {
+            var result: Summary
+            if collected[source] != nil {
+                result = collectedAt.map { ReportRange(period, now: $0).start == range.start } == true
+                    ? rangeSummary(source, period) : Summary()
+            } else {
+                let archived = matchesPeriod ? rangeSummary(source, period) : Summary()
+                result = independent ? ledger.independentSummary(source, range: range, archived: archived) ?? archived : archived
+            }
+            result.models = Model.mergingAliases(result.models)
+            if result.price.usd != nil && collected[source] != nil && ledger.hasUnpricedCollectedDays(source, range: range) {
+                result.price.usdPartial = true
+            }
+            return result
+        }
         let tools = Tool.selected(tool, in: visible)
         if tool == .all {
-            let parts = tools.map { rangeSummary($0,period) }
+            let parts = tools.map(part)
             let known = parts.compactMap(\.tokens)
-            return Summary(models: parts.flatMap(\.models).filter { isDisplayModel($0.name) }, tokens: known.isEmpty ? nil : valid(known.reduce(0,+)), price: .subtotal(parts.map(\.price)), knownTools: parts.reduce(0) { $0 + $1.knownTools }, pricedTools: parts.reduce(0) { $0 + $1.pricedTools })
+            var price = Price.subtotal(parts.map(\.price))
+            if price.usd != nil && parts.contains(where: { $0.price.usd == nil && positive($0.tokens, $0.credits, $0.partialOutput, $0.price.cny) }) {
+                price.usdPartial = true
+            }
+            return Summary(models: parts.flatMap(\.models), tokens: known.isEmpty ? nil : valid(known.reduce(0,+)), price: price, knownTools: parts.reduce(0) { $0 + $1.knownTools }, pricedTools: parts.reduce(0) { $0 + $1.pricedTools })
         }
-        var result = tools.isEmpty ? Summary() : rangeSummary(tool, period)
-        result.models.removeAll { !isDisplayModel($0.name) }
-        return result
+        return tools.isEmpty ? Summary() : part(tool)
     }
     private func rangeSummary(_ tool: Tool, _ period: Period) -> Summary {
         guard !failed(tool), let r = ranges(tool)?[period] else { return Summary() }
@@ -953,7 +1396,7 @@ struct LocalSnapshot: Sendable {
             return Price(usd: u.flatMap { $0 > 0 || tokens == 0 ? $0 : nil }, cny: c.flatMap { $0 > 0 || tokens == 0 ? $0 : nil })
         }
         let partialOnly = schema == .outputOnly || r.coverage == "output_only"
-        let p = partialOnly || schema == .activityOnly || schema == .qoderCLI ? Price() : price(r.cost,r.cost_cny,total)
+        var p = partialOnly || schema == .activityOnly || schema == .qoderCLI ? Price() : price(r.cost,r.cost_cny,total)
         let rows: [Model] = (r.models ?? []).enumerated().compactMap { index, m in
             guard let name = m.name, !name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return nil }
             if (tool == .grok || tool.schema == .qoderCLI) && r.usage_available != true {
@@ -973,9 +1416,19 @@ struct LocalSnapshot: Sendable {
             }
             let creditOnly = positive(m.credits) && modelTotal == nil
             let perf = r.perf?.model(name)
-            let modelPrice = partialOnly || schema == .activityOnly || schema == .qoderCLI ? Price() : price(m.cost,m.cost_cny,modelTotal)
-            let modelCache = tool.schema == .gemini || tool.schema == .qoderIDE ? ratio(m.cached,sumFields(m.in,m.cached)) : ratio(m.cr,sumFields(m.in,m.cr,m.cw))
-            return Model(id: "\(tool.id)-\(index)", name: name, tool: tool, tokens: modelTotal.map { $0/1_000_000 }, input: creditOnly || partialOnly ? nil : valid(m.in).map { $0/1_000_000 }, output: creditOnly ? nil : valid(m.out).map { $0/1_000_000 }, price: modelPrice, speed: perf?.speed, ttft: valid(perf?.ttft), cache: partialOnly ? nil : modelCache)
+            var modelPrice = partialOnly || schema == .activityOnly || schema == .qoderCLI ? Price() : price(m.cost,m.cost_cny,modelTotal)
+            modelPrice.usdPartial = modelPrice.usd != nil && m.cost_partial == true
+            let usesCached = tool.schema == .gemini || tool.schema == .qoderIDE
+            let cacheInput = partialOnly ? nil : (usesCached ? sumFields(m.in,m.cached) : sumFields(m.in,m.cr,m.cw))
+            let modelCache = ratio(usesCached ? m.cached : m.cr, cacheInput)
+            return Model(id: "\(tool.id)-\(index)", name: name, tool: tool, tokens: modelTotal.map { $0/1_000_000 }, input: creditOnly || partialOnly ? nil : valid(m.in).map { $0/1_000_000 }, output: creditOnly ? nil : valid(m.out).map { $0/1_000_000 }, price: modelPrice, speed: perf?.speed, ttft: valid(perf?.ttft), cache: modelCache, cacheInput: cacheInput)
+        }
+        if p.usd != nil {
+            let pricedModels = rows.contains { positive($0.price.usd) }
+            let hasUnpricedModel = rows.contains {
+                isDisplayModel($0.name) && $0.price.usd == nil && positive($0.tokens, $0.price.cny)
+            }
+            p.usdPartial = r.cost_partial == true || rows.contains { $0.price.usdPartial } || (pricedModels && hasUnpricedModel)
         }
         let hit = schema == .qoderIDE ? ratio(r.cached, input) : input.flatMap { $0 > 0 ? valid(r.hit).flatMap { $0 <= 100 ? $0/100 : nil } : nil }
         return Summary(models: rows, tokens: total.map { $0/1_000_000 }, price: p, speed: r.perf?.speed, cache: hit, knownTools: total == nil ? 0 : 1, pricedTools: p.usd == nil ? 0 : 1, sessions: valid(r.sessions), credits: valid(r.credits).flatMap { $0 > 0 ? $0 : nil }, partialOutput: partialOnly ? sumFields(r.out,r.reason).map { $0 / 1_000_000 } : nil)
@@ -1032,6 +1485,13 @@ struct MenuQuotaReading {
     }
 }
 
+enum RefreshResult: String, Sendable {
+    case updated = "已更新"
+    case unchanged = "暂无新数据"
+    case partial = "部分完成"
+    case failed = "刷新失败"
+}
+
 @MainActor @Observable final class PreviewState {
     var tool: Tool = .all
     var period: Period = .week
@@ -1058,7 +1518,18 @@ struct MenuQuotaReading {
     private(set) var active: Set<Tool>
     private(set) var preferences: ToolPreferences
     private let defaults: UserDefaults
-    private(set) var dataDirectory: URL
+    nonisolated static let nativeCollectionKey = "luma.statistics.nativeCollection.v1"
+    private(set) var nativeCollection: Bool
+    private(set) var collectorConnections: Set<String> = []
+    private(set) var collectionStatus = ""
+    private(set) var isRefreshing = false
+    private(set) var manualRefreshResult: RefreshResult?
+    private static let manualRefreshDateKey = "luma.statistics.lastManualRefresh.v1"
+    private(set) var lastManualRefreshAt: Date?
+    @ObservationIgnored private var clearRefreshResult: Task<Void, Never>?
+    private(set) var hasImportedHistory = false
+    private(set) var importingHistory = false
+    private(set) var importStatus: String?
     var visibleTools: [Tool] { preferences.visible(active: active) }
     var selectedTools: [Tool] { Tool.selected(tool, in: visibleTools) }
     init(snapshot: LocalSnapshot? = nil, defaults: UserDefaults = .standard) {
@@ -1066,7 +1537,13 @@ struct MenuQuotaReading {
         self.snapshot = initial
         self.defaults = defaults
         self.updates = SoftwareUpdates(defaults: defaults)
-        self.dataDirectory = LocalSnapshot.preferredDirectory(defaults: defaults)
+        self.lastManualRefreshAt = snapshot == nil ? defaults.object(forKey: Self.manualRefreshDateKey) as? Date : nil
+        self.nativeCollection = defaults.object(forKey: Self.nativeCollectionKey) as? Bool ?? true
+        self.collectorConnections = ExtendedCollector.Accounts.enabled(defaults)
+        if snapshot == nil {
+            defaults.removeObject(forKey: LocalSnapshot.retiredDirectoryPreferenceKey)
+            self.hasImportedHistory = HistoryImport.cutoff(in: LocalSnapshot.defaultDirectory) != nil
+        }
         self.active = initial.activeTools()
         self.preferences = ToolPreferences(defaults: defaults)
         self.showStatusQuota = defaults.object(forKey: Self.statusQuotaKey) as? Bool ?? true
@@ -1081,13 +1558,14 @@ struct MenuQuotaReading {
         guard showStatusQuota else { return nil }
         let candidates = visibleTools.filter { statusQuotaToolID == "auto" || $0.id == statusQuotaToolID }
         for tool in candidates {
-            guard let quota = snapshot.quota(tool) else { continue }
+            guard let quota = snapshot.quota(tool), !quota.historical else { continue }
             if let balance = quota.balance, statusQuotaPeriod == "balance" || (statusQuotaPeriod == "auto" && quota.primary == nil) {
                 let stale = balance.hasSuffix(" · 可能过期")
                 let value = stale ? String(balance.dropLast(" · 可能过期".count)) : balance
                 return MenuQuotaReading(tool: tool, period: nil, value: value, warning: stale ? "可能过期" : nil)
             }
-            let chosen = statusQuotaPeriod == "auto" ? quota.primary : quota.windows.first { $0.id == statusQuotaPeriod }
+            let windows = snapshot.independent ? quota.windows.filter { !$0.window.isStale } : quota.windows
+            let chosen = statusQuotaPeriod == "auto" ? windows.first : windows.first { $0.id == statusQuotaPeriod }
             if let chosen {
                 let warning = chosen.window.isStale ? "过期" : chosen.window.remaining <= 0.1 ? "剩余较少" : nil
                 return MenuQuotaReading(tool: tool, period: chosen.label, value: percent(chosen.window.remaining), warning: warning)
@@ -1103,47 +1581,153 @@ struct MenuQuotaReading {
         }
         return statusQuotaLabel == nil ? "所选额度暂无数据，仅显示图标" : "显示所选额度；过期时标记提醒"
     }
-    func setDataDirectory(_ directory: URL?) {
-        let next = directory?.standardizedFileURL ?? LocalSnapshot.defaultDirectory
-        guard next.isFileURL, next != dataDirectory else { return }
-        dataDirectory = next
-        if directory == nil { defaults.removeObject(forKey: LocalSnapshot.directoryPreferenceKey) }
-        else { defaults.set(next.path, forKey: LocalSnapshot.directoryPreferenceKey) }
-        var pending = LocalSnapshot()
-        pending.status = "正在读取统计"
-        replaceSnapshot(pending)
+    func setNativeCollection(_ enabled: Bool) {
+        guard enabled != nativeCollection else { return }
+        nativeCollection = enabled
+        defaults.set(enabled, forKey: Self.nativeCollectionKey)
+        sourceRevision += 1
+        collectionStatus = enabled ? "准备读取本机用量…" : "自动采集已暂停"
         refresh()
     }
-    @ObservationIgnored private var lastRefresh = ContinuousClock().now
-    @ObservationIgnored private var refreshing = false
-    func refresh() {
-        guard !refreshing else { return }
-        refreshing = true
-        lastRefresh = ContinuousClock().now
-        let directory = dataDirectory
+    func importHistory(from source: URL) {
+        guard !importingHistory, !hasImportedHistory else { return }
+        importingHistory = true
+        importStatus = nil
+        let base = LocalSnapshot.defaultDirectory
         Task {
-            let (snapshot, active) = await Task.detached(priority: .utility) {
-                let snapshot = LocalSnapshot.read(directory: directory)
-                return (snapshot, snapshot.activeTools())
+            let error = await Task.detached(priority: .utility) {
+                do { try HistoryImport.capture(from: source, into: base); return nil as String? }
+                catch { return error.localizedDescription }
             }.value
-            refreshing = false
-            guard directory == dataDirectory else { refresh(); return }
+            importingHistory = false
+            if let error { importStatus = error; return }
+            hasImportedHistory = true
+            importStatus = "历史已导入，原目录未改动。"
+            sourceRevision += 1
+            refresh()
+        }
+    }
+    @ObservationIgnored private var lastRefresh = ContinuousClock().now
+    @ObservationIgnored private var sourceRevision = 0
+    func connectCollector(_ connection: ExtendedCollector.Connection, fields: [String: String]) throws {
+        try ExtendedCollector.Accounts.save(connection, fields: fields, defaults: defaults)
+        collectorConnections = ExtendedCollector.Accounts.enabled(defaults)
+        sourceRevision += 1
+        refresh()
+    }
+
+    func disconnectCollector(_ connection: ExtendedCollector.Connection) throws {
+        try ExtendedCollector.Accounts.remove(connection, defaults: defaults)
+        collectorConnections = ExtendedCollector.Accounts.enabled(defaults)
+        sourceRevision += 1
+        refresh()
+    }
+
+    func refresh(manually: Bool = false) {
+        guard !isRefreshing, !importingHistory else { return }
+        if manually {
+            clearRefreshResult?.cancel()
+            manualRefreshResult = nil
+        }
+        isRefreshing = true
+        lastRefresh = ContinuousClock().now
+        let collect = nativeCollection, revision = sourceRevision
+        let connections = collectorConnections
+        let previous = manually ? snapshot : nil
+        let base = LocalSnapshot.defaultDirectory
+        if collect { collectionStatus = "正在读取本机用量…" }
+        Task {
+            let (snapshot, active, imported, message, result) = await Task.detached(priority: .utility) {
+                let cutoff = HistoryImport.cutoff(in: base)
+                let imported = cutoff != nil
+                let archive = imported ? LocalSnapshot.read(directory: HistoryImport.archive(in: base)) : LocalSnapshot()
+                let coveredTools = imported ? archive.archivedUsageTools : []
+                var native: NativeUsage?
+                var message = ""
+                var completedRead = false
+                var hadReadError = false
+                do {
+                    if collect {
+                        try HistoryImport.prepareBase(base)
+                        native = try NativeUsage.collect(in: base, home: FileManager.default.homeDirectoryForCurrentUser,
+                                                         since: cutoff, coveredTools: coveredTools)
+                        let unavailable = Tool.registry.filter { native?.unavailableTools.contains($0.id) == true }
+                        completedRead = true
+                        hadReadError = !unavailable.isEmpty
+                        message = unavailable.isEmpty ? "已检查本机统计" :
+                            "部分日志未读取：\(unavailable.map(\.rawValue).joined(separator: "、"))"
+                        if native?.backfillPending == true {
+                            message = unavailable.isEmpty ? "正在分批补采本机历史" : message + " · 正在补采其他记录"
+                        }
+                    } else if FileManager.default.fileExists(atPath: base.path) {
+                        try HistoryImport.prepareBase(base)
+                        native = try NativeUsage.read(in: base)
+                        completedRead = true
+                        message = native?.events.isEmpty == false ? "自动采集已暂停，已保存的用量仍可查看" : ""
+                    }
+                } catch {
+                    hadReadError = true
+                    message = error.localizedDescription
+                    native = try? NativeUsage.read(in: base)
+                }
+                var extended = ExtendedCollector.read(in: base)
+                if collect {
+                    do {
+                        try HistoryImport.prepareBase(base)
+                        extended = try ExtendedCollector.collect(in: base, home: FileManager.default.homeDirectoryForCurrentUser,
+                                                                 options: ExtendedCollector.Accounts.read(connections))
+                        completedRead = true
+                    } catch {
+                        hadReadError = true
+                        message = [message, error.localizedDescription].filter { !$0.isEmpty }.joined(separator: " · ")
+                    }
+                }
+                let snapshot = archive.mergingNative(native, cutoff: cutoff).mergingCollector(extended, enabled: connections)
+                let unavailable = Tool.registry.filter { snapshot.collectionErrors.contains($0.id) }
+                if !unavailable.isEmpty {
+                    hadReadError = true
+                    message += " · 部分来源不可用（\(unavailable.map(\.rawValue).joined(separator: "、"))）"
+                }
+                let active = snapshot.activeTools()
+                let result: RefreshResult
+                if hadReadError {
+                    result = completedRead ? .partial : .failed
+                } else {
+                    result = previous.map { snapshot.hasNewData(comparedTo: $0) } == true ? .updated : .unchanged
+                    if result == .updated && message == "已检查本机统计" { message = "统计已更新" }
+                }
+                return (snapshot, active, imported, message, result)
+            }.value
+            isRefreshing = false
+            guard revision == sourceRevision else { refresh(manually: manually); return }
+            hasImportedHistory = imported
+            collectionStatus = message
             self.snapshot = snapshot
             self.active = active
             reconcileSelection()
+            if manually {
+                manualRefreshResult = result
+                let finishedAt = Date()
+                lastManualRefreshAt = finishedAt
+                defaults.set(finishedAt, forKey: Self.manualRefreshDateKey)
+                clearRefreshResult = Task { [weak self] in
+                    do { try await Task.sleep(for: .seconds(5)) } catch { return }
+                    self?.manualRefreshResult = nil
+                }
+            }
         }
     }
     // 按读取开始时间安排下一次刷新，避免读取耗时造成整轮跳过。
     private var refreshDelay: Duration {
-        max(refreshing ? .seconds(1) : .milliseconds(100), .seconds(60) - lastRefresh.duration(to: ContinuousClock().now))
+        max(isRefreshing ? .seconds(1) : .milliseconds(100), .seconds(60) - lastRefresh.duration(to: ContinuousClock().now))
     }
     func startStatusRefresh() {
         Task { [weak self] in
             while !Task.isCancelled {
-                guard let delay = self.map({ $0.showStatusQuota ? $0.refreshDelay : .seconds(60) }) else { return }
+                guard let delay = self.map({ $0.showStatusQuota || $0.nativeCollection ? $0.refreshDelay : .seconds(60) }) else { return }
                 do { try await Task.sleep(for: delay) } catch { return }
                 guard let self else { return }
-                if self.showStatusQuota && self.lastRefresh.duration(to: ContinuousClock().now) >= .seconds(60) { self.refresh() }
+                if (self.showStatusQuota || self.nativeCollection) && self.lastRefresh.duration(to: ContinuousClock().now) >= .seconds(60) { self.refresh() }
             }
         }
     }
